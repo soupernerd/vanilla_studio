@@ -1,0 +1,734 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Vanilla Studio</title>
+    <link rel="stylesheet" href="styles/main.css">
+    <link rel="stylesheet" href="styles/markdown.css">
+    <!-- Markdown Renderer -->
+    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+    <!-- CodeMirror 6 - Text Editor -->
+    <script type="module" src="scripts/app-codemirror.js"></script>
+</head>
+
+<body>
+    <svg class="icon-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        <symbol id="icon-search" viewBox="0 0 24 24">
+            <circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"></circle>
+            <path d="M21 21l-4.35-4.35" stroke="currentColor" stroke-width="2" stroke-linecap="round"></path>
+        </symbol>
+        <symbol id="icon-settings" viewBox="0 0 24 24">
+            <path d="M12 8a4 4 0 1 0 0 8a4 4 0 0 0 0-8Z"></path>
+            <path
+                d="M20.4 12a8.4 8.4 0 0 0-.1-1.3l2-1.5-2-3.4-2.3.9a8.6 8.6 0 0 0-2.1-1.2L15.5 3h-4l-.4 2.5a8.6 8.6 0 0 0-2.1 1.2l-2.3-.9-2 3.4 2 1.5a8.4 8.4 0 0 0 0 2.6l-2 1.5 2 3.4 2.3-.9a8.6 8.6 0 0 0 2.1 1.2l.4 2.5h4l.4-2.5a8.6 8.6 0 0 0 2.1-1.2l2.3.9 2-3.4-2-1.5c.1-.4.1-.9.1-1.3Z">
+            </path>
+        </symbol>
+        <symbol id="icon-save" viewBox="0 0 24 24">
+            <path d="M5 3h11l3 3v15H5V3Z"></path>
+            <path d="M7 3v8h10V6l-1-1H7Z"></path>
+            <path d="M7 13h10v6H7v-6Z"></path>
+        </symbol>
+        <symbol id="icon-expand" viewBox="0 0 24 24">
+            <path d="M4 10V4h6"></path>
+            <path d="M20 14v6h-6"></path>
+            <path d="M14 4h6v6"></path>
+            <path d="M4 20v-6h6"></path>
+        </symbol>
+        <symbol id="icon-collapse" viewBox="0 0 24 24">
+            <path d="M10 4H4v6"></path>
+            <path d="M14 20h6v-6"></path>
+            <path d="M20 10V4h-6"></path>
+            <path d="M4 14v6h6"></path>
+        </symbol>
+        <symbol id="icon-send" viewBox="0 0 24 24">
+            <path d="M3 11l18-8-8 18-2-7-8-3Z"></path>
+        </symbol>
+        <symbol id="icon-refresh" viewBox="0 0 24 24">
+            <path d="M20 6v6h-6"></path>
+            <path d="M20 12a8 8 0 1 1-2.3-5.7"></path>
+        </symbol>
+        <symbol id="icon-open" viewBox="0 0 24 24">
+            <path d="M14 3h7v7"></path>
+            <path d="M10 14L21 3"></path>
+            <path d="M5 7v14h14v-5"></path>
+        </symbol>
+        <symbol id="icon-close" viewBox="0 0 24 24">
+            <path d="M6 6l12 12"></path>
+            <path d="M18 6l-12 12"></path>
+        </symbol>
+        <symbol id="icon-download" viewBox="0 0 24 24">
+            <path d="M12 3v12"></path>
+            <path d="M8 11l4 4 4-4"></path>
+            <path d="M4 17h16v4H4z"></path>
+        </symbol>
+        <symbol id="icon-delete" viewBox="0 0 24 24">
+            <path d="M3 6h18"></path>
+            <path d="M8 6V4h8v2"></path>
+            <path d="M6 6l1 14h10l1-14"></path>
+        </symbol>
+        <symbol id="icon-design" viewBox="0 0 24 24">
+            <!-- VAN-0008: Code/layers icon for design mode -->
+            <path d="M16 18l6-6-6-6"></path>
+            <path d="M8 6l-6 6 6 6"></path>
+        </symbol>
+        <!-- VAN-0004: Device preview icons -->
+        <symbol id="icon-device-desktop" viewBox="0 0 24 24">
+            <rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect>
+            <path d="M8 21h8"></path>
+            <path d="M12 17v4"></path>
+        </symbol>
+        <symbol id="icon-device-tablet" viewBox="0 0 24 24">
+            <rect x="4" y="2" width="16" height="20" rx="2" ry="2"></rect>
+            <path d="M12 18h.01"></path>
+        </symbol>
+        <symbol id="icon-device-mobile" viewBox="0 0 24 24">
+            <rect x="5" y="2" width="14" height="20" rx="2" ry="2"></rect>
+            <path d="M12 18h.01"></path>
+        </symbol>
+        <symbol id="icon-folder" viewBox="0 0 24 24">
+            <path d="M3 6h7l2 2h9v10H3z"></path>
+        </symbol>
+        <symbol id="icon-file" viewBox="0 0 24 24">
+            <path d="M6 3h9l3 3v15H6z"></path>
+            <path d="M15 3v4h4"></path>
+        </symbol>
+        <symbol id="icon-file-js" viewBox="0 0 24 24">
+            <path d="M6 2h9l5 5v15H6z" fill="currentColor"></path>
+            <path d="M15 2v5h5" fill="currentColor"></path>
+            <text x="7.5" y="17" font-size="8" font-family="Segoe UI, sans-serif" font-weight="700"
+                fill="var(--file-icon-text, #ffffff)">JS</text>
+        </symbol>
+        <symbol id="icon-file-ts" viewBox="0 0 24 24">
+            <path d="M6 2h9l5 5v15H6z" fill="currentColor"></path>
+            <path d="M15 2v5h5" fill="currentColor"></path>
+            <text x="8.5" y="17" font-size="8" font-family="Segoe UI, sans-serif" font-weight="700"
+                fill="var(--file-icon-text, #ffffff)">TS</text>
+        </symbol>
+        <symbol id="icon-file-html" viewBox="0 0 24 24">
+            <path d="M6 2h9l5 5v15H6z" fill="currentColor"></path>
+            <path d="M15 2v5h5" fill="currentColor"></path>
+            <text x="6.8" y="17" font-size="8" font-family="Segoe UI, sans-serif" font-weight="700"
+                fill="var(--file-icon-text, #ffffff)">HTML</text>
+        </symbol>
+        <symbol id="icon-file-css" viewBox="0 0 24 24">
+            <path d="M6 2h9l5 5v15H6z" fill="currentColor"></path>
+            <path d="M15 2v5h5" fill="currentColor"></path>
+            <text x="7.5" y="17" font-size="8" font-family="Segoe UI, sans-serif" font-weight="700"
+                fill="var(--file-icon-text, #ffffff)">CSS</text>
+        </symbol>
+        <symbol id="icon-file-md" viewBox="0 0 24 24">
+            <path d="M6 2h9l5 5v15H6z" fill="currentColor"></path>
+            <path d="M15 2v5h5" fill="currentColor"></path>
+            <text x="8.2" y="17" font-size="8" font-family="Segoe UI, sans-serif" font-weight="700"
+                fill="var(--file-icon-text, #ffffff)">MD</text>
+        </symbol>
+        <symbol id="icon-file-json" viewBox="0 0 24 24">
+            <path d="M6 2h9l5 5v15H6z" fill="currentColor"></path>
+            <path d="M15 2v5h5" fill="currentColor"></path>
+            <text x="6.9" y="17" font-size="8" font-family="Segoe UI, sans-serif" font-weight="700"
+                fill="var(--file-icon-text, #ffffff)">JSON</text>
+        </symbol>
+        <symbol id="icon-file-img" viewBox="0 0 24 24">
+            <path d="M6 2h9l5 5v15H6z" fill="currentColor"></path>
+            <path d="M15 2v5h5" fill="currentColor"></path>
+            <text x="7.3" y="17" font-size="8" font-family="Segoe UI, sans-serif" font-weight="700"
+                fill="var(--file-icon-text, #ffffff)">IMG</text>
+        </symbol>
+        <symbol id="icon-file-txt" viewBox="0 0 24 24">
+            <path d="M6 2h9l5 5v15H6z" fill="currentColor"></path>
+            <path d="M15 2v5h5" fill="currentColor"></path>
+            <text x="8.1" y="17" font-size="8" font-family="Segoe UI, sans-serif" font-weight="700"
+                fill="var(--file-icon-text, #ffffff)">TXT</text>
+        </symbol>
+        <symbol id="icon-file-pdf" viewBox="0 0 24 24">
+            <path d="M6 2h9l5 5v15H6z" fill="currentColor"></path>
+            <path d="M15 2v5h5" fill="currentColor"></path>
+            <text x="7.5" y="17" font-size="8" font-family="Segoe UI, sans-serif" font-weight="700"
+                fill="var(--file-icon-text, #ffffff)">PDF</text>
+        </symbol>
+        <symbol id="icon-caret-right" viewBox="0 0 24 24">
+            <path d="M9 6l6 6-6 6"></path>
+        </symbol>
+        <symbol id="icon-caret-down" viewBox="0 0 24 24">
+            <path d="M6 9l6 6 6-6"></path>
+        </symbol>
+        <symbol id="icon-new-file" viewBox="0 0 24 24">
+            <path d="M6 3h9l3 3v15H6z"></path>
+            <path d="M15 3v4h4"></path>
+            <path d="M12 12v6"></path>
+            <path d="M9 15h6"></path>
+        </symbol>
+        <symbol id="icon-new-folder" viewBox="0 0 24 24">
+            <path d="M3 6h7l2 2h9v10H3z"></path>
+            <path d="M12 11v6"></path>
+            <path d="M9 14h6"></path>
+        </symbol>
+    </svg>
+    <div class="app">
+        <!-- Header -->
+        <header class="header">
+            <div class="header-brand">
+                <h1>Vanilla Studio</h1>
+            </div>
+            <div class="header-actions">
+                <button id="settingsBtn" class="btn btn-icon" title="Settings" aria-label="Settings">
+                    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                        <use href="#icon-settings"></use>
+                    </svg>
+                    <span class="sr-only">Settings</span>
+                </button>
+            </div>
+        </header>
+
+        <!-- Main Layout -->
+        <div class="main-layout split-layout">
+
+            <!-- LEFT PANE: Tools & Chat -->
+            <div class="left-pane">
+
+                <!-- TOP HALF: Workspace (Projects & Files) -->
+                <div class="pane-section workspace-section">
+                    <div class="tabs">
+                        <button class="tab active" data-tab="projects">Projects</button>
+                        <button class="tab" data-tab="files">Files</button>
+                    </div>
+
+                    <div class="tab-content hidden" id="tab-files">
+                        <div class="workspace-bar">
+                            <div class="workspace-bar-row">
+                                <div class="workspace-title">
+                                    <span class="workspace-label">Workspace</span>
+                                    <span id="currentProjectName" class="workspace-name">No Project</span>
+                                </div>
+                                <div class="workspace-actions">
+                                    <button id="newFileBtn" class="btn btn-icon" type="button" title="New file"
+                                        aria-label="New file">
+                                        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                                            <use href="#icon-new-file"></use>
+                                        </svg>
+                                    </button>
+                                    <button id="newFolderBtn" class="btn btn-icon" type="button" title="New folder"
+                                        aria-label="New folder">
+                                        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                                            <use href="#icon-new-folder"></use>
+                                        </svg>
+                                    </button>
+                                    <button id="refreshFilesBtn" class="btn btn-icon" type="button"
+                                        title="Refresh files" aria-label="Refresh files">
+                                        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                                            <use href="#icon-refresh"></use>
+                                        </svg>
+                                    </button>
+                                    <button id="collapseAllBtn" class="btn btn-icon" type="button"
+                                        title="Collapse all folders" aria-label="Collapse all folders">
+                                        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                                            <use href="#icon-caret-right"></use>
+                                        </svg>
+                                    </button>
+                                    <button id="fileSearchBtn" class="btn btn-icon hidden" type="button"
+                                        title="Search files" aria-label="Search files">
+                                        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                                            <use href="#icon-search"></use>
+                                        </svg>
+                                    </button>
+                                </div>
+                            </div>
+                            <div class="file-search hidden" id="fileSearchBar">
+                                <input id="fileSearchInput" type="text" placeholder="Search in project..."
+                                    autocomplete="off">
+                                <button id="fileSearchClear" class="btn btn-small" type="button">Clear</button>
+                                <div id="fileSearchResults" class="file-search-results hidden"></div>
+                            </div>
+                        </div>
+                        <div id="fileTree" class="file-tree">
+                            <p class="muted">Select a project to view files</p>
+                        </div>
+                    </div>
+
+                    <div class="tab-content" id="tab-projects">
+                        <div class="section-header">
+                            <h3>My Projects</h3>
+                            <button id="newProjectBtn" class="btn btn-small">+ New</button>
+                        </div>
+                        <ul id="projectList" class="project-list">
+                            <li class="loading">Loading projects...</li>
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Chat Resizer -->
+                <div class="resizer-horizontal" id="chatResizer"></div>
+
+                <!-- BOTTOM HALF: Chat -->
+                <div class="pane-section chat-section" id="chatSection">
+                    <!-- Expanded Resizer -->
+                    <div class="chat-resize-handle chat-resize-corner" id="chatResizeCorner"></div>
+
+                    <div class="chat-header">
+                        <div class="chat-header-left">
+                            <div class="chat-model">
+                                <span id="aiStatus" class="status-indicator"></span>
+                                <h3 id="aiModelHeader"></h3>
+                            </div>
+                            <div id="sessionTokenDisplay" class="session-tokens"></div>
+                        </div>
+                        <div class="chat-header-right">
+                            <button id="saveChatBtn" class="btn btn-icon" title="Save Chat Log" style="font-size: 16px;"
+                                aria-label="Save Chat Log">
+                                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                                    <use href="#icon-save"></use>
+                                </svg>
+                                <span class="sr-only">Save Chat Log</span>
+                            </button>
+                            <button id="newChatBtn" class="btn btn-icon" title="New Chat / History"
+                                style="font-size: 18px; font-weight: bold;">+</button>
+                            <button id="expandChatBtn" class="btn btn-icon" title="Expand Chat" aria-label="Expand Chat"
+                                data-expanded="false">
+                                <svg class="icon icon-expand" viewBox="0 0 24 24" aria-hidden="true">
+                                    <use href="#icon-expand"></use>
+                                </svg>
+                                <svg class="icon icon-collapse hidden" viewBox="0 0 24 24" aria-hidden="true">
+                                    <use href="#icon-collapse"></use>
+                                </svg>
+                                <span class="sr-only">Expand</span>
+                            </button>
+                        </div>
+                    </div>
+
+                    <!-- History View / New Chat Dashboard -->
+                    <div id="historyView" class="history-view hidden">
+                        <div class="history-header-actions" style="position: relative;">
+                            <h3>Start a New Chat</h3>
+                            <p class="text-muted" style="font-size: 12px; margin-bottom: 12px;">Type below to start
+                                fresh, or resume a chat below.</p>
+                            <button id="closeHistoryBtn" class="btn btn-text"
+                                style="position: absolute; top: 0; right: 0; background:transparent; border:none; color:var(--text-muted); cursor:pointer;">Close</button>
+                        </div>
+
+                        <div class="history-section-title"
+                            style="font-size:11px; text-transform:uppercase; color:var(--text-muted); margin: 8px 0;">
+                            Recent Conversations</div>
+                        <div id="historyList" class="history-list">
+                            <!-- Populated by JS -->
+                        </div>
+                    </div>
+
+                    <div id="chatMessages" class="chat-messages">
+                        <div class="message system">
+                            <div class="message-content">
+                                <p><strong>Welcome to Vanilla Studio!</strong></p>
+                            </div>
+                        </div>
+                        <!-- MS-0019: AI status created dynamically by app-chat.js -->
+                    </div>
+
+                    <!-- MS-0030: Pending Changes Bar (above chat input) -->
+                    <div id="pendingChangesBar" class="pending-changes-bar hidden">
+                        <div class="pending-bar-header" id="pendingBarHeader">
+                            <div class="pending-summary">
+                                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
+                                    <path
+                                        d="M14 2H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V8l-6-6zm-1 2l5 5h-5V4zM6 20V4h6v6h6v10H6z" />
+                                </svg>
+                                <span class="pending-count-text"><span id="pendingFileCount">0</span> file(s)
+                                    changed</span>
+                                <span class="pending-stats" id="pendingStats"></span>
+                            </div>
+                            <div class="pending-actions">
+                                <button id="pendingUndoAllBtn" class="btn-pending-action btn-undo" title="Undo All">
+                                    <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
+                                        <path
+                                            d="M12.5 8c-2.65 0-5.05.99-6.9 2.6L2 7v9h9l-3.62-3.62c1.39-1.16 3.16-1.88 5.12-1.88 3.54 0 6.55 2.31 7.6 5.5l2.37-.78C21.08 11.03 17.15 8 12.5 8z" />
+                                    </svg>
+                                    Undo All
+                                </button>
+                                <button id="pendingReviewBtn" class="btn-pending-action btn-review"
+                                    title="Review Changes">
+                                    <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
+                                        <path
+                                            d="M19 19H5V5h7V3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2v-7h-2v7zM14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7z" />
+                                    </svg>
+                                    Review
+                                </button>
+                            </div>
+                            <button id="pendingToggleBtn" class="pending-toggle" title="Toggle file list">
+                                <svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor">
+                                    <path d="M7 10l5 5 5-5z" />
+                                </svg>
+                            </button>
+                        </div>
+                        <div id="pendingFileList" class="pending-file-list hidden">
+                            <!-- Files populated by JS -->
+                        </div>
+                    </div>
+
+                    <div class="chat-input-container">
+                        <div id="chatAttachmentPreview" class="chat-attachments hidden"></div>
+                        <textarea id="chatInput" class="chat-input" placeholder="Ask the assistant..."
+                            rows="1"></textarea>
+                        <button id="sendBtn" class="btn btn-icon" aria-label="Send">
+                            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                                <use href="#icon-send"></use>
+                            </svg>
+                            <span class="sr-only">Send</span>
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Resizer -->
+            <div class="resizer" id="mainResizer"></div>
+
+            <!-- RIGHT PANE: Preview / Workbench -->
+            <div class="right-pane">
+                <!-- File Tabs Bar -->
+                <div class="file-tabs-bar" id="fileTabsBar">
+                    <div class="file-tabs-container" id="fileTabsContainer">
+                        <!-- File tabs inserted dynamically -->
+                    </div>
+                </div>
+
+                <div class="preview-header hidden">
+                    <div class="url-bar">
+                        <span class="protocol">https://</span>
+                        <input type="text" value="localhost:3000" readonly class="url-input">
+                    </div>
+                    <div class="preview-device">
+                        <!-- VAN-0007: Single device icon that cycles through modes -->
+                        <button id="deviceCycleBtn" class="btn btn-icon" data-device="desktop"
+                            title="Desktop (click to cycle)">
+                            <svg class="icon" viewBox="0 0 24 24">
+                                <use id="deviceIconUse" href="#icon-device-desktop"></use>
+                            </svg>
+                        </button>
+                    </div>
+                    <div class="preview-actions">
+                        <button id="toggleTerminalBtn" class="btn btn-small" title="Toggle Terminal"
+                            aria-label="Toggle Terminal">Terminal</button>
+                        <button id="toggleDesignBtn" class="btn btn-small" title="Toggle Design Mode"
+                            aria-label="Toggle Design Mode">
+                            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                                <use href="#icon-design"></use>
+                            </svg>
+                            <span class="sr-only">Design Mode</span>
+                        </button>
+                        <button id="previewRefreshBtn" class="btn btn-icon" title="Refresh" aria-label="Reload">
+                            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                                <use href="#icon-refresh"></use>
+                            </svg>
+                            <span class="sr-only">Reload</span>
+                        </button>
+                        <button id="previewOpenBtn" class="btn btn-icon" title="Open in New Tab"
+                            aria-label="Open in New Tab">
+                            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                                <use href="#icon-open"></use>
+                            </svg>
+                            <span class="sr-only">Open in New Tab</span>
+                        </button>
+                    </div>
+                </div>
+                <div class="preview-container">
+                    <div class="placeholder-preview">
+                        <div class="empty-state">
+                            <span class="icon">Preview</span>
+                            <h3>Live Preview</h3>
+                            <p>Build your project to see it here.</p>
+                        </div>
+                    </div>
+                    <iframe id="appPreview" class="app-preview hidden"></iframe>
+
+                    <!-- Code View Overlay -->
+                    <div id="filePreview" class="code-view hidden">
+                        <div class="code-header">
+                            <span id="filePath">file.js</span>
+                            <div class="code-header-actions">
+                                <button id="renameFileBtn" class="btn btn-small" type="button">Rename</button>
+                                <button id="editFileBtn" class="btn btn-small" type="button">Edit</button>
+                                <button id="saveFileBtn" class="btn btn-small hidden" type="button">Save</button>
+                                <button id="cancelEditBtn" class="btn btn-small hidden" type="button">Cancel</button>
+                            </div>
+                        </div>
+                        <!-- MS-0022: Editor with side search panel -->
+                        <div id="editorWrapper" class="editor-wrapper">
+                            <!-- CodeMirror container (replaces textarea when loaded) -->
+                            <div id="codemirrorContainer" class="codemirror-container hidden"></div>
+                            <!-- Fallback textarea (used if CodeMirror fails to load) -->
+                            <textarea id="fileEditor" class="file-editor hidden" spellcheck="false"></textarea>
+
+                            <!-- MS-0022: Collapsible Search Panel (right side) -->
+                            <div id="editorSearchPanel" class="editor-search-panel collapsed">
+                                <div class="search-panel-toggle" id="searchPanelToggle"
+                                    title="Toggle Search (Ctrl+Shift+F)">
+                                    <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
+                                        <path
+                                            d="M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z" />
+                                    </svg>
+                                </div>
+                                <div class="search-panel-content">
+                                    <div class="search-panel-header">
+                                        <span>Find & Replace</span>
+                                        <button id="closeSearchPanel" class="btn btn-icon btn-tiny"
+                                            title="Close">×</button>
+                                    </div>
+                                    <div class="search-panel-body">
+                                        <div class="search-input-row">
+                                            <input type="text" id="editorSearchInput" placeholder="Find..."
+                                                class="search-field">
+                                            <span id="searchMatchCount" class="search-match-count">0/0</span>
+                                        </div>
+                                        <div class="search-input-row">
+                                            <input type="text" id="editorReplaceInput" placeholder="Replace..."
+                                                class="search-field">
+                                        </div>
+                                        <div class="search-options">
+                                            <label title="Match Case"><input type="checkbox" id="searchCaseSensitive">
+                                                Aa</label>
+                                            <label title="Whole Word"><input type="checkbox" id="searchWholeWord">
+                                                W</label>
+                                            <label title="Regex"><input type="checkbox" id="searchRegex"> .*</label>
+                                        </div>
+                                        <div class="search-actions">
+                                            <button id="searchPrevBtn" class="btn btn-small"
+                                                title="Previous (Shift+Enter)">↑ Prev</button>
+                                            <button id="searchNextBtn" class="btn btn-small" title="Next (Enter)">↓
+                                                Next</button>
+                                        </div>
+                                        <div class="search-actions">
+                                            <button id="replaceBtn" class="btn btn-small">Replace</button>
+                                            <button id="replaceAllBtn" class="btn btn-small">All</button>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                        <iframe id="filePreviewFrame" class="file-preview-frame app-preview hidden"></iframe>
+                        <pre id="fileContentWrapper"><code id="fileContent"></code></pre>
+                        <div id="markdownContent" class="markdown-body hidden"></div>
+                    </div>
+
+                    <!-- Property Inspector Panel (WYSIWYG) -->
+                    <div id="propertyPanel" class="property-panel hidden">
+                        <div class="property-panel-header">
+                            <h4>Properties</h4>
+                            <div class="property-panel-actions">
+                                <button id="closePropPanel" class="btn btn-icon" aria-label="Close">
+                                    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                                        <use href="#icon-close"></use>
+                                    </svg>
+                                    <span class="sr-only">Close</span>
+                                </button>
+                            </div>
+                        </div>
+                        <div id="propPanelResizer" class="panel-resizer" aria-hidden="true"></div>
+                        <div id="propPanelResizerLeft" class="panel-resizer panel-resizer-left" aria-hidden="true">
+                        </div>
+                        <div class="property-panel-body">
+                            <div id="selectedElementInfo" class="prop-info">
+                                <span id="propTagName">n/a</span>
+                                <span id="propSelector" class="muted">n/a</span>
+                            </div>
+                            <div class="prop-group">
+                                <label>Background</label>
+                                <input type="color" id="propBgColor" value="#ffffff">
+                                <label class="prop-inline">
+                                    <input type="checkbox" id="propBgTransparent">
+                                    <span>Transparent</span>
+                                </label>
+                            </div>
+                            <div class="prop-group">
+                                <label>Text Color</label>
+                                <input type="color" id="propTextColor" value="#000000">
+                                <label class="prop-inline">
+                                    <input type="checkbox" id="propTextTransparent">
+                                    <span>Transparent</span>
+                                </label>
+                            </div>
+                            <div class="prop-group">
+                                <label>Text</label>
+                                <textarea id="propTextContent" rows="3" placeholder="Edit text..."></textarea>
+                                <button id="propApplyTextBtn" class="btn btn-small" type="button">Apply Text</button>
+                            </div>
+                            <div class="prop-group">
+                                <label>Font Size</label>
+                                <div class="prop-row">
+                                    <input type="range" id="propFontSize" min="8" max="72" value="16">
+                                    <span id="propFontSizeValue">16px</span>
+                                </div>
+                            </div>
+                            <div class="prop-group">
+                                <label>Padding</label>
+                                <input type="number" id="propPadding" min="0" max="100" value="0">
+                            </div>
+                            <div class="prop-group">
+                                <label>Border Radius</label>
+                                <input type="number" id="propBorderRadius" min="0" max="50" value="0">
+                            </div>
+                        </div>
+                        <div class="property-panel-footer">
+                            <button id="propUndoBtn" class="btn btn-small" type="button">Undo</button>
+                            <button id="propRedoBtn" class="btn btn-small" type="button">Redo</button>
+                            <button id="propDeleteBtn" class="btn btn-small" type="button">Delete</button>
+                            <button id="propCancelBtn" class="btn btn-small" type="button">Cancel</button>
+                            <button id="propSaveBtn" class="btn btn-primary" type="button">Save to File</button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Terminal Panel -->
+                <div id="terminalPanel" class="terminal-panel hidden">
+                    <div class="terminal-header">
+                        <h3>Terminal</h3>
+                        <div class="terminal-actions">
+                            <button id="terminalClearBtn" class="btn btn-small" type="button">Clear</button>
+                            <button id="terminalCloseBtn" class="btn btn-small" type="button">Close</button>
+                        </div>
+                    </div>
+                    <div id="terminalOutput" class="terminal-output"></div>
+                    <div class="terminal-input">
+                        <span class="terminal-prompt">$</span>
+                        <input id="terminalCommand" type="text" placeholder="npm install" autocomplete="off">
+                        <button id="terminalRunBtn" class="btn btn-small" type="button">Run</button>
+                    </div>
+                </div>
+            </div>
+
+        </div>
+    </div>
+
+    <div id="fileContextMenu" class="context-menu hidden"></div>
+
+    <!-- Settings Modal -->
+    <div id="settingsModal" class="modal-overlay hidden">
+        <div class="modal settings-modal">
+            <div class="modal-header">
+                <h3>AI Settings</h3>
+                <button id="closeSettingsBtn" class="btn-icon" aria-label="Close">
+                    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                        <use href="#icon-close"></use>
+                    </svg>
+                    <span class="sr-only">Close</span>
+                </button>
+            </div>
+
+            <form id="settingsForm">
+                <input type="text" name="username" autocomplete="username" class="sr-only" tabindex="-1"
+                    aria-hidden="true">
+                <div class="modal-body">
+                    <div class="form-group settings-provider-group">
+                        <label>Provider</label>
+                        <select id="providerSelect">
+                            <option value="ollama">Ollama (Local)</option>
+                            <option value="anthropic">Anthropic (Claude)</option>
+                            <option value="openai">OpenAI (ChatGPT)</option>
+                            <option value="google">Google (Gemini)</option>
+                        </select>
+                    </div>
+
+                    <div class="form-group settings-model-group hidden">
+                        <label>Model</label>
+                        <select id="modelSelect">
+                            <option value="">Loading models...</option>
+                        </select>
+                    </div>
+
+                    <div class="form-divider" id="apiKeysDivider">
+                        <span>API Keys</span>
+                    </div>
+
+                    <div class="form-group api-key-group" data-provider="anthropic">
+                        <label>Anthropic API Key <a href="https://console.anthropic.com/settings/keys" target="_blank"
+                                class="key-link">Get key</a></label>
+                        <div class="input-with-btn">
+                            <input type="password" id="anthropicKey" placeholder="sk-ant-..."
+                                autocomplete="new-password">
+                            <button class="btn btn-small" data-test="anthropic" type="button">Test</button>
+                            <button class="btn btn-small btn-secondary" data-clear="anthropic"
+                                type="button">Clear</button>
+                        </div>
+                    </div>
+
+                    <div class="form-group api-key-group" data-provider="openai">
+                        <label>OpenAI API Key <a href="https://platform.openai.com/api-keys" target="_blank"
+                                class="key-link">Get key</a></label>
+                        <div class="input-with-btn">
+                            <input type="password" id="openaiKey" placeholder="sk-..." autocomplete="new-password">
+                            <button class="btn btn-small" data-test="openai" type="button">Test</button>
+                            <button class="btn btn-small btn-secondary" data-clear="openai" type="button">Clear</button>
+                        </div>
+                    </div>
+
+                    <div class="form-group api-key-group" data-provider="google">
+                        <label>Google API Key <a href="https://aistudio.google.com/apikey" target="_blank"
+                                class="key-link">Get key</a></label>
+                        <div class="input-with-btn">
+                            <input type="password" id="googleKey" placeholder="AIza..." autocomplete="new-password">
+                            <button class="btn btn-small" data-test="google" type="button">Test</button>
+                            <button class="btn btn-small btn-secondary" data-clear="google" type="button">Clear</button>
+                        </div>
+                    </div>
+
+                    <div class="form-group checkbox-group">
+                        <label class="checkbox-label">
+                            <input type="checkbox" id="rememberKeys" checked>
+                            <span class="checkbox-text">Store keys locally (encrypted)</span>
+                        </label>
+                    </div>
+
+                    <!-- File ops setting removed - tool calling now has built-in approval gates -->
+
+                    <div class="form-group checkbox-group">
+                        <label class="checkbox-label">
+                            <input type="checkbox" id="enableContextAudit">
+                            <span class="checkbox-text">Show context audit (testing)</span>
+                        </label>
+                    </div>
+                </div>
+
+                <div class="modal-actions">
+                    <button id="cancelSettingsBtn" class="btn btn-secondary" type="button">Cancel</button>
+                    <button id="saveSettingsBtn" class="btn btn-primary" type="button">Save Settings</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Command Palette Modal -->
+    <div id="commandPalette" class="command-palette-overlay hidden">
+        <div class="command-palette">
+            <div class="command-palette-input-container">
+                <input type="text" id="commandPaletteInput" class="command-palette-input"
+                    placeholder="Type a command or search..." autocomplete="off">
+            </div>
+            <div class="command-palette-results" id="commandPaletteResults">
+                <!-- Commands will be populated by JS -->
+            </div>
+            <div class="command-palette-footer">
+                <span class="shortcut-hint">↑↓ Navigate</span>
+                <span class="shortcut-hint">Enter Select</span>
+                <span class="shortcut-hint">Esc Close</span>
+            </div>
+        </div>
+    </div>
+
+    <script src="scripts/app-core.js"></script>
+    <script src="scripts/app-db.js"></script>
+    <script src="scripts/app-pending.js"></script>
+    <script src="scripts/app-file-modals.js"></script>
+    <script src="scripts/app-file-ops.js"></script>
+    <script src="scripts/app-file-tree.js"></script>
+    <script src="scripts/app-file-tabs.js"></script>
+    <script src="scripts/app-file-search.js"></script>
+    <script src="scripts/app-files.js"></script>
+    <script src="scripts/app-chat-queue.js"></script>
+    <script src="scripts/app-chat.js"></script>
+    <script src="scripts/app-terminal.js"></script>
+    <script src="scripts/app-wysiwyg.js"></script>
+    <script src="scripts/app-settings.js"></script>
+    <script src="scripts/app-commands.js"></script>
+    <script src="scripts/app-resizers.js"></script>
+    <script src="scripts/app-init.js"></script>
+</body>
+
+</html>

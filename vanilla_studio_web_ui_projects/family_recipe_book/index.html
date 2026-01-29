@@ -1,0 +1,266 @@
+﻿<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Family Recipe Book</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header>
+    <div class="nav">
+      <button class="brand" data-nav="home" type="button"><span class="brand-dot"></span>Family Recipe Book</button>
+      <div class="nav-actions">
+        <button class="ghost nav-btn" data-nav="home">Home/Recipes</button>
+        <button class="ghost nav-btn" data-nav="planner">Planner</button>
+        <button class="ghost nav-btn" data-nav="shopping">Shopping</button>
+        <button class="ghost nav-btn" data-nav="editor">Add Recipe</button>
+        <button class="ghost nav-btn" data-nav="favorites">Favorites</button>
+        <div class="user-block" id="user-menu">
+          <button class="ghost user-trigger" id="user-trigger" type="button">
+            <span class="user-name" id="user-name">Guest</span>
+            <span class="user-meta" id="user-meta">Not signed in</span>
+          </button>
+          <div class="user-dropdown" id="user-dropdown">
+            <button class="ghost" type="button" data-nav="profile">Profile</button>
+            <button class="ghost" id="logout-btn" type="button">Log out</button>
+          </div>
+        </div>
+        <button class="ghost" id="theme-toggle" type="button">Dark</button>
+      </div>
+      <button class="menu-toggle" id="menu-toggle">Menu</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="view" id="view-login">
+      <div class="panel login-panel">
+        <h1>Welcome back</h1>
+        <p class="muted">Sign in with a name and PIN, or create a new family profile.</p>
+        <div class="login-grid">
+          <form class="card" id="login-form">
+            <h2>Sign in</h2>
+            <label>
+              Name
+              <input type="text" name="name" autocomplete="username" required />
+            </label>
+            <label>
+              PIN
+              <input type="password" name="pin" inputmode="numeric" maxlength="4" required />
+            </label>
+            <button class="btn primary" type="submit">Sign in</button>
+            <p class="form-note" id="login-error"></p>
+          </form>
+          <form class="card" id="signup-form">
+            <h2>Create a profile</h2>
+            <label>
+              Name
+              <input type="text" name="name" autocomplete="username" required />
+            </label>
+            <label>
+              4-digit PIN
+              <input type="password" name="pin" inputmode="numeric" maxlength="4" required />
+            </label>
+            <button class="btn primary" type="submit">Create profile</button>
+            <p class="form-note" id="signup-error"></p>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <section class="view" id="view-home">
+      <section class="hero">
+        <div>
+          <h1>Recipe library mock</h1>
+        </div>
+        <div class="pane">
+          <div class="chip-row" id="quick-tags"></div>
+        </div>
+      </section>
+
+      <section class="filters">
+        <div class="search-wrap">
+          <input id="search" type="search" placeholder="Search recipes by title or ingredient..." />
+          <button class="pill" id="search-btn" type="button">Search</button>
+        </div>
+        <select id="sort">
+          <option value="title">Sort: Title</option>
+          <option value="time">Sort: Total time</option>
+          <option value="rating">Sort: Rating</option>
+        </select>
+        <div class="chip-row" id="categories"></div>
+      </section>
+
+      <section class="featured">
+        <div class="hero-grid">
+          <article class="hero-card" id="hero-main"></article>
+          <article class="side-card" id="hero-side-1"></article>
+          <article class="side-card" id="hero-side-2"></article>
+        </div>
+      </section>
+
+      <section class="grid">
+        <div class="section-title">
+          <span id="results-count">Showing 0 recipes</span>
+          <span id="favorites-count">Favorites: 0</span>
+        </div>
+        <div class="grid-inner" id="cards"></div>
+      </section>
+      <div class="empty" id="empty-state" style="display:none;"></div>
+    </section>
+
+    <section class="view" id="view-detail">
+      <div class="detail-header">
+        <button class="btn ghost" data-nav="home">Back to list</button>
+        <div class="detail-actions">
+          <button class="btn ghost" id="edit-recipe">Edit</button>
+          <button class="btn danger" id="delete-recipe">Delete</button>
+        </div>
+      </div>
+      <div class="detail-card" id="detail-card"></div>
+    </section>
+
+    <section class="view" id="view-editor">
+      <div class="panel">
+        <h1 id="editor-title">Add a recipe</h1>
+        <form class="editor-form" id="recipe-form">
+          <div class="form-grid">
+            <label>
+              Title
+              <input type="text" name="title" required />
+            </label>
+            <label>
+              Category
+              <input type="text" name="category" required />
+            </label>
+            <label>
+              Tags (comma separated)
+              <input type="text" name="tags" />
+            </label>
+            <label>
+              Servings
+              <input type="text" name="servings" />
+            </label>
+            <label>
+              Prep minutes
+              <input type="number" name="prep" min="0" />
+            </label>
+            <label>
+              Cook minutes
+              <input type="number" name="cook" min="0" />
+            </label>
+          </div>
+
+          <label>
+            Short description
+            <textarea name="description" rows="2"></textarea>
+          </label>
+
+          <div class="ingredient-block">
+            <div class="ingredient-header">
+              <h3>Ingredients</h3>
+              <button class="ghost" id="add-ingredient" type="button">Add ingredient</button>
+            </div>
+            <div class="ingredient-list" id="ingredients-list"></div>
+          </div>
+
+          <label>
+            Steps (one per line)
+            <textarea name="steps" rows="6" required></textarea>
+          </label>
+
+          <div class="photo-block">
+            <div>
+              <h3>Recipe photos</h3>
+              <p class="muted small">Up to 4 photos, 2MB each (jpg/png/webp).</p>
+              <input type="file" id="photo-input" accept="image/*" multiple />
+              <p class="form-note" id="photo-error"></p>
+            </div>
+            <div class="photo-preview" id="photo-preview"></div>
+          </div>
+
+          <label class="checkbox">
+            <input type="checkbox" name="featured" />
+            Feature on the home hero section
+          </label>
+
+          <div class="form-actions">
+            <button class="btn primary" type="submit">Save recipe</button>
+            <button class="btn ghost" type="button" id="cancel-edit">Cancel</button>
+          </div>
+          <p class="form-note" id="recipe-error"></p>
+        </form>
+      </div>
+    </section>
+
+    <section class="view" id="view-planner">
+      <div class="panel">
+        <div class="planner-header">
+          <div>
+            <h1>Monthly meal planner</h1>
+            <p class="muted">Plan breakfast, lunch, and dinner for 7 to 31 days.</p>
+          </div>
+          <div class="planner-controls">
+            <label>
+              Start date
+              <input type="date" id="planner-start" />
+            </label>
+            <label>
+              Days
+              <input type="number" id="planner-days" min="7" max="31" />
+            </label>
+            <button class="btn primary" id="planner-save">Save plan</button>
+          </div>
+        </div>
+        <div class="planner-grid" id="planner-grid"></div>
+      </div>
+    </section>
+
+    <section class="view" id="view-shopping">
+      <div class="panel">
+        <div class="planner-header">
+          <div>
+            <h1>Shopping list</h1>
+            <p class="muted">Generate a list from your planned meals.</p>
+          </div>
+          <div class="planner-controls">
+            <label>
+              Days
+              <input type="number" id="shopping-days" min="1" max="31" />
+            </label>
+            <button class="btn primary" id="generate-list">Generate list</button>
+            <button class="btn ghost" id="clear-list">Clear list</button>
+          </div>
+        </div>
+        <div class="shopping-list" id="shopping-list"></div>
+      </div>
+    </section>
+
+    <section class="view" id="view-profile">
+      <div class="panel">
+        <h1 id="profile-name">Profile</h1>
+        <div class="profile-grid">
+          <div class="profile-card">
+            <h3>Contributions</h3>
+            <p class="muted" id="profile-stats">-</p>
+          </div>
+          <div class="profile-card">
+            <h3>Ratings</h3>
+            <p class="muted" id="profile-ratings">-</p>
+          </div>
+        </div>
+        <div>
+          <h3>Recipes you added</h3>
+          <div class="grid-inner" id="profile-recipes"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>Local-first. No servers, no sharing, just family recipes.</span>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

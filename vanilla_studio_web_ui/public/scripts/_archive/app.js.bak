@@ -1,0 +1,4382 @@
+/**
+ * Vanilla Studio WebUI - Main Application
+ * NOTE: Legacy monolith. The app now loads modular scripts from /scripts/app-*.js.
+ * This file is kept for reference until we remove it.
+ */
+
+// ============================================================
+// STATE
+// ============================================================
+
+const debugLog = (...args) => {
+    if (localStorage.getItem('vanilla_debug') === 'true') {
+        console.log(...args);
+    }
+};
+
+const state = {
+    projects: [],
+    currentProject: null,
+    ws: null,
+    terminalWs: null,
+    terminalQueue: [],
+    terminalRequestId: 0,
+    config: null,
+    personality: null,
+    ui: {
+        wasExpanded: false,
+        leftPaneWidth: null,
+        chatHeight: null,
+        expandedWidth: '60vw',
+        expandedHeight: '70vh',
+        defaultTab: 'preview',
+        showPreviewTab: true
+    },
+    // Token usage tracking for current session
+    sessionTokens: {
+        totalInput: 0,
+        totalOutput: 0,
+        totalCached: 0,
+        totalCost: 0,
+        totalSavings: 0,
+        messageCount: 0
+    },
+    availableModels: [], // Cache for model names
+    // File tabs system
+    openTabs: [], // Array of { id: string, path: string, name: string, type: 'file'|'preview', dirty: boolean, content: string|null }
+    activeTabId: 'preview', // Currently active tab ID
+    currentFiles: [],
+    treeState: {
+        collapsed: new Set()
+    },
+    editingFile: null,
+    tabViewModes: {},
+    lastFileTreeHash: '',
+    autoRefreshTimer: null,
+    pendingImages: []
+};
+
+function saveUISettings() {
+    const leftPane = document.querySelector('.left-pane');
+    const chatSection = document.getElementById('chatSection');
+
+    if (leftPane) state.ui.leftPaneWidth = leftPane.style.width;
+
+    if (chatSection) {
+        if (chatSection.classList.contains('expanded')) {
+            state.ui.expandedWidth = chatSection.style.width;
+            state.ui.expandedHeight = chatSection.style.height;
+        } else {
+            state.ui.chatHeight = chatSection.style.height;
+        }
+    }
+
+    localStorage.setItem('vanilla_ui_settings', JSON.stringify(state.ui));
+}
+
+function loadUISettings() {
+    try {
+        const saved = JSON.parse(localStorage.getItem('vanilla_ui_settings'));
+        if (saved) {
+            state.ui = { ...state.ui, ...saved };
+
+            // Apply widths immediately
+            if (state.ui.leftPaneWidth) {
+                const leftPane = document.querySelector('.left-pane');
+                if (leftPane) leftPane.style.width = state.ui.leftPaneWidth;
+            }
+            if (state.ui.chatHeight) {
+                const chatSection = document.getElementById('chatSection');
+                if (chatSection) chatSection.style.height = state.ui.chatHeight;
+            }
+        }
+    } catch (e) {
+        console.warn('Failed to load UI settings', e);
+    }
+}
+
+function sendWsPayload(payloadObj) {
+    const payload = JSON.stringify(payloadObj);
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+        state.ws.send(payload);
+    } else {
+        if (!state.messageQueue) state.messageQueue = [];
+        state.messageQueue.push(payload);
+        if (!state.ws || state.ws.readyState === WebSocket.CLOSED) {
+            connectWebSocket();
+        }
+    }
+}
+
+// ============================================================
+// LOCAL ENCRYPTION (API KEYS)
+// ============================================================
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+const cryptoState = { keyPromise: null };
+const CRYPTO_KEY_STORAGE = 'vanilla_crypto_key';
+
+function toBase64(bytes) {
+    let binary = '';
+    bytes.forEach((b) => {
+        binary += String.fromCharCode(b);
+    });
+    return btoa(binary);
+}
+
+function fromBase64(base64) {
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+        bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+}
+
+async function getCryptoKey() {
+    if (!window.crypto?.subtle) return null;
+    if (cryptoState.keyPromise) return cryptoState.keyPromise;
+
+    cryptoState.keyPromise = (async () => {
+        let rawKey = localStorage.getItem(CRYPTO_KEY_STORAGE);
+        if (!rawKey) {
+            const bytes = new Uint8Array(32);
+            crypto.getRandomValues(bytes);
+            rawKey = toBase64(bytes);
+            localStorage.setItem(CRYPTO_KEY_STORAGE, rawKey);
+        }
+        const keyBytes = fromBase64(rawKey);
+        return crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['encrypt', 'decrypt']);
+    })();
+
+    return cryptoState.keyPromise;
+}
+
+async function encryptValue(value) {
+    if (!value) return '';
+    const key = await getCryptoKey();
+    if (!key) return value;
+    try {
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const encoded = textEncoder.encode(value);
+        const cipher = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, encoded);
+        const combined = new Uint8Array(iv.byteLength + cipher.byteLength);
+        combined.set(iv, 0);
+        combined.set(new Uint8Array(cipher), iv.byteLength);
+        return `enc:${toBase64(combined)}`;
+    } catch (err) {
+        console.warn('Failed to encrypt value:', err);
+        return value;
+    }
+}
+
+async function decryptValue(value) {
+    if (!value) return '';
+    if (!value.startsWith('enc:')) return value;
+    const key = await getCryptoKey();
+    if (!key) return '';
+    try {
+        const payload = fromBase64(value.slice(4));
+        const iv = payload.slice(0, 12);
+        const data = payload.slice(12);
+        const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, data);
+        return textDecoder.decode(plain);
+    } catch (err) {
+        console.warn('Failed to decrypt value:', err);
+        return '';
+    }
+}
+
+async function readStoredKey(storageKey) {
+    const raw = localStorage.getItem(storageKey);
+    if (!raw) return '';
+    if (raw.startsWith('enc:')) {
+        return decryptValue(raw);
+    }
+    const encrypted = await encryptValue(raw);
+    if (encrypted && encrypted !== raw && encrypted.startsWith('enc:')) {
+        localStorage.setItem(storageKey, encrypted);
+    }
+    return raw;
+}
+
+// ============================================================
+// DOM ELEMENTS
+// ============================================================
+
+const elements = {
+    projectList: document.getElementById('projectList'),
+    chatMessages: document.getElementById('chatMessages'),
+    chatInput: document.getElementById('chatInput'),
+    chatAttachmentPreview: document.getElementById('chatAttachmentPreview'),
+    sendBtn: document.getElementById('sendBtn'),
+    fileTree: document.getElementById('fileTree'),
+    newProjectBtn: document.getElementById('newProjectBtn'),
+    appPreview: document.getElementById('appPreview'),
+    placeholderPreview: document.querySelector('.placeholder-preview'),
+    tabs: document.querySelectorAll('.tab'),
+    tabContents: document.querySelectorAll('.tab-content'),
+    currentProjectName: document.getElementById('currentProjectName'),
+    newChatBtn: document.getElementById('newChatBtn'),
+    closeHistoryBtn: document.getElementById('closeHistoryBtn'),
+    historyView: document.getElementById('historyView'),
+    historyList: document.getElementById('historyList'),
+    // File preview elements
+    filePreview: document.getElementById('filePreview'),
+    filePath: document.getElementById('filePath'),
+    fileContent: document.getElementById('fileContent'),
+    markdownContent: document.getElementById('markdownContent'),
+    toggleDesignBtn: document.getElementById('toggleDesignBtn'),
+    propertyPanel: document.getElementById('propertyPanel'),
+    fileSearchInput: document.getElementById('fileSearchInput'),
+    fileSearchClear: document.getElementById('fileSearchClear'),
+    fileSearchResults: document.getElementById('fileSearchResults'),
+    expandAllBtn: document.getElementById('expandAllBtn'),
+    collapseAllBtn: document.getElementById('collapseAllBtn'),
+    newFileBtn: document.getElementById('newFileBtn'),
+    newFolderBtn: document.getElementById('newFolderBtn'),
+    refreshFilesBtn: document.getElementById('refreshFilesBtn'),
+    fileOpsSettingRow: document.getElementById('fileOpsSettingRow'),
+    enableFileOps: document.getElementById('enableFileOps'),
+    renameFileBtn: document.getElementById('renameFileBtn'),
+    editFileBtn: document.getElementById('editFileBtn'),
+    saveFileBtn: document.getElementById('saveFileBtn'),
+    cancelEditBtn: document.getElementById('cancelEditBtn'),
+    fileEditor: document.getElementById('fileEditor'),
+    fileContentWrapper: document.getElementById('fileContentWrapper'),
+    fileContextMenu: document.getElementById('fileContextMenu'),
+    previewDeviceSelect: document.getElementById('previewDeviceSelect'),
+    toggleTerminalBtn: document.getElementById('toggleTerminalBtn'),
+    terminalPanel: document.getElementById('terminalPanel'),
+    terminalOutput: document.getElementById('terminalOutput'),
+    terminalCommand: document.getElementById('terminalCommand'),
+    terminalRunBtn: document.getElementById('terminalRunBtn'),
+    terminalClearBtn: document.getElementById('terminalClearBtn'),
+    terminalCloseBtn: document.getElementById('terminalCloseBtn'),
+    aiModelHeader: document.getElementById('aiModelHeader'),
+    aiStatus: document.getElementById('aiStatus')
+};
+
+// ============================================================
+// UI HELPERS
+// ============================================================
+
+function switchTab(tabId) {
+    // Update tabs
+    elements.tabs.forEach(t => {
+        if (t.dataset.tab === tabId) t.classList.add('active');
+        else t.classList.remove('active');
+    });
+
+    // Update content
+    elements.tabContents.forEach(c => {
+        if (c.id === `tab-${tabId}`) c.classList.remove('hidden');
+        else c.classList.add('hidden');
+    });
+}
+
+function setPreviewDevice(device) {
+    const previewContainer = document.querySelector('.preview-container');
+    if (!previewContainer || !elements.appPreview) return;
+
+    elements.appPreview.classList.remove('device-desktop', 'device-tablet', 'device-mobile');
+    previewContainer.classList.remove('device-mode');
+
+    if (device === 'tablet') {
+        elements.appPreview.classList.add('device-tablet');
+        previewContainer.classList.add('device-mode');
+    } else if (device === 'mobile') {
+        elements.appPreview.classList.add('device-mobile');
+        previewContainer.classList.add('device-mode');
+    } else {
+        elements.appPreview.classList.add('device-desktop');
+    }
+}
+
+function applyPersonalityConfig(personality) {
+    if (!personality || !personality.tools) return;
+
+    const tools = personality.tools;
+    const fileSearch = document.querySelector('.file-search');
+    const defaultTab = personality.ui?.layout?.defaultTab;
+    if (defaultTab === 'preview' || defaultTab === 'file') {
+        state.ui.defaultTab = defaultTab;
+    }
+    if (typeof personality.ui?.layout?.showPreviewTab === 'boolean') {
+        state.ui.showPreviewTab = personality.ui.layout.showPreviewTab;
+    }
+
+    if (tools.search && tools.search.enabled === false && fileSearch) {
+        fileSearch.classList.add('hidden');
+        if (elements.fileSearchResults) elements.fileSearchResults.classList.add('hidden');
+    }
+
+    if (tools.terminal && tools.terminal.enabled === false) {
+        if (elements.toggleTerminalBtn) elements.toggleTerminalBtn.classList.add('hidden');
+        if (elements.terminalPanel) elements.terminalPanel.classList.add('hidden');
+    } else if (tools.terminal && tools.terminal.enabled === true) {
+        if (elements.toggleTerminalBtn) elements.toggleTerminalBtn.classList.remove('hidden');
+    }
+
+    if (personality.ui && personality.ui.layout && personality.ui.layout.showTerminal) {
+        if (elements.terminalPanel) {
+            elements.terminalPanel.classList.remove('hidden');
+            connectTerminalWebSocket();
+        }
+    }
+
+    updateFileOpsSettingUI();
+}
+
+function setExpandButtonState(expanded) {
+    const expandBtn = document.getElementById('expandChatBtn');
+    if (!expandBtn) return;
+
+    const iconExpand = expandBtn.querySelector('.icon-expand');
+    const iconCollapse = expandBtn.querySelector('.icon-collapse');
+    const label = expandBtn.querySelector('.sr-only');
+
+    expandBtn.dataset.expanded = expanded ? 'true' : 'false';
+    if (iconExpand) iconExpand.classList.toggle('hidden', expanded);
+    if (iconCollapse) iconCollapse.classList.toggle('hidden', !expanded);
+    if (label) label.textContent = expanded ? 'Collapse' : 'Expand';
+    expandBtn.setAttribute('aria-label', expanded ? 'Collapse Chat' : 'Expand Chat');
+}
+
+function isFileOpsAllowed() {
+    const personalityEnabled = state.personality?.tools?.fileOps?.enabled;
+    const userEnabled = localStorage.getItem('vanilla_file_ops_enabled') === 'true';
+    return !!(personalityEnabled && userEnabled);
+}
+
+function updateFileOpsSettingUI() {
+    if (!elements.fileOpsSettingRow || !elements.enableFileOps) return;
+    const personalityEnabled = state.personality?.tools?.fileOps?.enabled;
+    if (personalityEnabled) {
+        elements.fileOpsSettingRow.classList.remove('hidden');
+        elements.enableFileOps.disabled = false;
+    } else {
+        elements.fileOpsSettingRow.classList.add('hidden');
+        elements.enableFileOps.disabled = true;
+    }
+}
+
+// Initialize tabs
+elements.tabs.forEach(tab => {
+    tab.addEventListener('click', () => switchTab(tab.dataset.tab));
+});
+
+// ============================================================
+// API FUNCTIONS
+// ============================================================
+
+async function fetchProjects() {
+    try {
+        const res = await fetch('/api/projects');
+        const data = await res.json();
+        return data.projects || [];
+    } catch (err) {
+        console.error('Failed to fetch projects:', err);
+        return [];
+    }
+}
+
+async function fetchConfig() {
+    try {
+        const res = await fetch('/api/config');
+        return await res.json();
+    } catch (err) {
+        console.error('Failed to fetch config:', err);
+        return null;
+    }
+}
+
+async function fetchPersonality() {
+    try {
+        const res = await fetch('/api/personality');
+        return await res.json();
+    } catch (err) {
+        console.error('Failed to fetch personality:', err);
+        return null;
+    }
+}
+
+async function fetchFiles(projectName) {
+    try {
+        const res = await fetch(`/api/projects/${projectName}/files`);
+        const data = await res.json();
+        return data.files || [];
+    } catch (err) {
+        console.error('Failed to fetch files:', err);
+        return [];
+    }
+}
+
+async function fetchFileContent(projectName, filePath) {
+    try {
+        const res = await fetch(`/api/projects/${projectName}/file?path=${encodeURIComponent(filePath)}`);
+        return await res.json();
+    } catch (err) {
+        console.error('Failed to fetch file:', err);
+        return null;
+    }
+}
+
+async function createProject(name) {
+    try {
+        const res = await fetch('/api/projects', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name })
+        });
+        return await res.json();
+    } catch (err) {
+        console.error('Failed to create project:', err);
+        return { error: err.message };
+    }
+}
+
+async function createFile(projectName, filePath, content) {
+    try {
+        const res = await fetch(`/api/projects/${projectName}/file`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ path: filePath, content })
+        });
+        return await res.json();
+    } catch (err) {
+        console.error('Failed to create file:', err);
+        return { error: err.message };
+    }
+}
+
+async function createFolder(projectName, folderPath) {
+    try {
+        const res = await fetch(`/api/projects/${projectName}/folder`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ path: folderPath })
+        });
+        return await res.json();
+    } catch (err) {
+        console.error('Failed to create folder:', err);
+        return { error: err.message };
+    }
+}
+
+async function deleteProject(projectName) {
+    try {
+        const res = await fetch(`/api/projects/${projectName}`, {
+            method: 'DELETE'
+        });
+        return await res.json();
+    } catch (err) {
+        console.error('Failed to delete project:', err);
+        return { error: err.message };
+    }
+}
+
+function downloadProject(projectName) {
+    // Trigger download via hidden iframe or direct link
+    window.open(`/api/projects/${projectName}/download`, '_blank');
+    addMessage(`Downloading ${projectName}...`, 'system');
+}
+
+
+function showDeleteConfirmation(projectName) {
+    // Create modal
+    const modal = document.createElement('div');
+    modal.className = 'modal-overlay';
+    modal.id = 'deleteModal';
+    modal.innerHTML = `
+        <div class="modal">
+            <h3>Delete Project</h3>
+            <p>This will permanently delete <strong>${projectName}</strong> and all its files.</p>
+            <p>Type the project name to confirm:</p>
+            <input type="text" id="deleteConfirmInput" placeholder="${projectName}" autocomplete="off">
+            <div class="modal-actions">
+                <button class="btn btn-secondary" id="cancelDeleteBtn">Cancel</button>
+                <button class="btn btn-danger" id="confirmDeleteBtn" disabled>Delete</button>
+            </div>
+        </div>
+    `;
+    document.body.appendChild(modal);
+
+    const input = modal.querySelector('#deleteConfirmInput');
+    const confirmBtn = modal.querySelector('#confirmDeleteBtn');
+    const cancelBtn = modal.querySelector('#cancelDeleteBtn');
+
+    // Enable button only when name matches
+    input.addEventListener('input', () => {
+        confirmBtn.disabled = input.value !== projectName;
+    });
+
+    // Cancel
+    cancelBtn.addEventListener('click', () => {
+        modal.remove();
+    });
+
+    // Confirm delete
+    confirmBtn.addEventListener('click', async () => {
+        confirmBtn.disabled = true;
+        confirmBtn.textContent = 'Deleting...';
+
+        const result = await deleteProject(projectName);
+        modal.remove();
+
+        if (result.success) {
+            addMessage(`Deleted project: ${projectName}`, 'system');
+            // Refresh projects
+            state.projects = await fetchProjects();
+            renderProjects(state.projects);
+            // Clear current if deleted
+            if (state.currentProject?.name === projectName) {
+                state.currentProject = null;
+            }
+        } else {
+            addMessage(`Failed to delete: ${result.error}`, 'system');
+        }
+    });
+
+    // Close on overlay click
+    modal.addEventListener('click', (e) => {
+        if (e.target === modal) modal.remove();
+    });
+
+    // Focus input
+    setTimeout(() => input.focus(), 100);
+}
+
+
+// ============================================================
+// COMMAND PARSER - REMOVED (Vanilla Mode)
+// ============================================================
+
+function extractCommandBlocks(text) {
+    if (!text) return [];
+    const blocks = [];
+    const regex = /```(?:studio-command|file-ops)\s*([\s\S]*?)```/g;
+    let match;
+    while ((match = regex.exec(text)) !== null) {
+        blocks.push(match[1]);
+    }
+    return blocks;
+}
+
+function promptModal({ title, label, placeholder = '', defaultValue = '', confirmLabel = 'OK', validate = null }) {
+    return new Promise((resolve) => {
+        const modal = document.createElement('div');
+        modal.className = 'modal-overlay';
+        modal.id = 'promptModal';
+        modal.innerHTML = `
+            <div class="modal">
+                <h3>${escapeHtml(title)}</h3>
+                <p>${escapeHtml(label)}</p>
+                <input type="text" id="promptModalInput" placeholder="${escapeHtml(placeholder)}" autocomplete="off" value="${escapeHtml(defaultValue)}">
+                <div class="modal-actions">
+                    <button class="btn btn-secondary" id="promptCancelBtn">Cancel</button>
+                    <button class="btn btn-primary" id="promptConfirmBtn">${escapeHtml(confirmLabel)}</button>
+                </div>
+            </div>
+        `;
+        document.body.appendChild(modal);
+
+        const input = modal.querySelector('#promptModalInput');
+        const confirmBtn = modal.querySelector('#promptConfirmBtn');
+        const cancelBtn = modal.querySelector('#promptCancelBtn');
+
+        const updateState = () => {
+            if (typeof validate === 'function') {
+                confirmBtn.disabled = !validate(input.value.trim());
+            }
+        };
+
+        updateState();
+
+        input.addEventListener('input', updateState);
+        input.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' && !confirmBtn.disabled) {
+                confirmBtn.click();
+            }
+        });
+
+        const close = (value) => {
+            modal.remove();
+            resolve(value);
+        };
+
+        cancelBtn.addEventListener('click', () => close(null));
+        confirmBtn.addEventListener('click', () => close(input.value.trim()));
+
+        modal.addEventListener('click', (e) => {
+            if (e.target === modal) close(null);
+        });
+
+        setTimeout(() => input.focus(), 50);
+    });
+}
+
+function showCreateProjectModal() {
+    const modal = document.createElement('div');
+    modal.className = 'modal-overlay';
+    modal.id = 'createProjectModal';
+    modal.innerHTML = `
+        <div class="modal">
+            <h3>New Project</h3>
+            <p>Project names can include letters, numbers, dashes, and underscores.</p>
+            <input type="text" id="newProjectName" placeholder="my_project" autocomplete="off">
+            <div class="modal-actions">
+                <button class="btn btn-secondary" id="cancelCreateProjectBtn">Cancel</button>
+                <button class="btn btn-primary" id="confirmCreateProjectBtn" disabled>Create</button>
+            </div>
+        </div>
+    `;
+    document.body.appendChild(modal);
+
+    const input = modal.querySelector('#newProjectName');
+    const confirmBtn = modal.querySelector('#confirmCreateProjectBtn');
+    const cancelBtn = modal.querySelector('#cancelCreateProjectBtn');
+
+    const isValidName = (value) => /^[a-zA-Z0-9_-]+$/.test(value);
+
+    input.addEventListener('input', () => {
+        confirmBtn.disabled = !isValidName(input.value.trim());
+    });
+
+    cancelBtn.addEventListener('click', () => {
+        modal.remove();
+    });
+
+    confirmBtn.addEventListener('click', async () => {
+        const name = input.value.trim();
+        if (!isValidName(name)) return;
+        confirmBtn.disabled = true;
+        confirmBtn.textContent = 'Creating...';
+
+        const result = await createProject(name);
+        modal.remove();
+
+        if (result.error) {
+            addMessage(`Failed to create project: ${result.error}`, 'system');
+            return;
+        }
+
+        addMessage(`Created project: ${name}`, 'system');
+        state.projects = await fetchProjects();
+        renderProjects(state.projects);
+        selectProject(name);
+    });
+
+    modal.addEventListener('click', (e) => {
+        if (e.target === modal) modal.remove();
+    });
+
+    setTimeout(() => input.focus(), 100);
+}
+
+function confirmModal(message, confirmLabel = 'Confirm') {
+    return new Promise((resolve) => {
+        const modal = document.createElement('div');
+        modal.className = 'modal-overlay';
+        modal.innerHTML = `
+            <div class="modal">
+                <h3>Confirm</h3>
+                <p>${escapeHtml(message)}</p>
+                <div class="modal-actions">
+                    <button class="btn btn-secondary" id="confirmCancelBtn">Cancel</button>
+                    <button class="btn btn-primary" id="confirmOkBtn">${escapeHtml(confirmLabel)}</button>
+                </div>
+            </div>
+        `;
+        document.body.appendChild(modal);
+
+        const cleanup = (value) => {
+            modal.remove();
+            resolve(value);
+        };
+
+        modal.querySelector('#confirmCancelBtn')?.addEventListener('click', () => cleanup(false));
+        modal.querySelector('#confirmOkBtn')?.addEventListener('click', () => cleanup(true));
+        modal.addEventListener('click', (e) => {
+            if (e.target === modal) cleanup(false);
+        });
+    });
+}
+
+function normalizeActions(payload) {
+    if (!payload) return [];
+    if (Array.isArray(payload)) return payload;
+    if (Array.isArray(payload.actions)) return payload.actions;
+    if (payload.action || payload.op || payload.type) return [payload];
+    return [];
+}
+
+function describeAction(action) {
+    const op = action.op || action.action || action.type;
+    const path = action.path || action.from || '';
+    const to = action.to || action.newPath || '';
+    if (op === 'rename') return `Rename ${path} → ${to}`;
+    if (op === 'delete' || op === 'remove') return `Delete ${path}`;
+    if (op === 'mkdir' || op === 'create_folder') return `Create folder ${path}`;
+    if (op === 'write' || op === 'create') return `Write ${path}`;
+    return `${op} ${path}`;
+}
+
+function confirmFileOps(actions) {
+    return new Promise((resolve) => {
+        const modal = document.createElement('div');
+        modal.className = 'modal-overlay';
+        modal.innerHTML = `
+            <div class="modal">
+                <h3>Apply file changes?</h3>
+                <p>The assistant proposed the following actions:</p>
+                <ul class="file-ops-list">
+                    ${actions.map(a => `<li>${escapeHtml(describeAction(a))}</li>`).join('')}
+                </ul>
+                <div class="modal-actions">
+                    <button class="btn btn-secondary" id="cancelFileOpsBtn">Cancel</button>
+                    <button class="btn btn-primary" id="applyFileOpsBtn">Apply</button>
+                </div>
+            </div>
+        `;
+        document.body.appendChild(modal);
+
+        const cleanup = (value) => {
+            modal.remove();
+            resolve(value);
+        };
+
+        modal.querySelector('#cancelFileOpsBtn')?.addEventListener('click', () => cleanup(false));
+        modal.querySelector('#applyFileOpsBtn')?.addEventListener('click', () => cleanup(true));
+        modal.addEventListener('click', (e) => {
+            if (e.target === modal) cleanup(false);
+        });
+    });
+}
+
+async function executeFileOps(actions) {
+    if (!state.currentProject) {
+        addMessage('Select a project before applying file operations.', 'system');
+        return;
+    }
+    for (const action of actions) {
+        const op = action.op || action.action || action.type;
+        const path = action.path || action.from;
+        const to = action.to || action.newPath;
+        if (!op) continue;
+
+        if (op === 'write' || op === 'create') {
+            const result = await createFile(state.currentProject.name, path, action.content || '');
+            if (result.error) addMessage(`Write failed: ${result.error}`, 'system');
+            else addMessage(`Wrote ${path}`, 'system');
+        } else if (op === 'delete' || op === 'remove') {
+            const result = await deleteFileEntry(state.currentProject.name, path);
+            if (result.error) addMessage(`Delete failed: ${result.error}`, 'system');
+            else addMessage(`Deleted ${path}`, 'system');
+        } else if (op === 'rename') {
+            const result = await renameEntry(state.currentProject.name, path, to);
+            if (result.error) addMessage(`Rename failed: ${result.error}`, 'system');
+            else addMessage(`Renamed ${path} → ${to}`, 'system');
+            if (path && to) updateOpenTabsAfterRename(path, to);
+        } else if (op === 'mkdir' || op === 'create_folder') {
+            const result = await createFolder(state.currentProject.name, path);
+            if (result.error) addMessage(`Create folder failed: ${result.error}`, 'system');
+            else addMessage(`Created folder ${path}`, 'system');
+        }
+    }
+    const files = await fetchFiles(state.currentProject.name);
+    state.currentFiles = files;
+    renderFileTree(state.currentFiles);
+}
+
+async function parseAndExecuteCommands(fullText) {
+    if (!isFileOpsAllowed()) {
+        addMessage('File operations are disabled. Enable them in Settings and use a supporting personality.', 'system');
+        return;
+    }
+    const blocks = extractCommandBlocks(fullText);
+    if (blocks.length === 0) return;
+    const actions = [];
+    blocks.forEach((block) => {
+        try {
+            const payload = JSON.parse(block.trim());
+            actions.push(...normalizeActions(payload));
+        } catch (err) {
+            addMessage(`Failed to parse file ops: ${err.message}`, 'system');
+        }
+    });
+    if (actions.length === 0) return;
+    const confirmed = await confirmFileOps(actions);
+    if (!confirmed) {
+        addMessage('File operations cancelled.', 'system');
+        return;
+    }
+    await executeFileOps(actions);
+}
+
+// ============================================================
+// RENDER FUNCTIONS
+// ============================================================
+
+function renderProjects(projects) {
+    if (projects.length === 0) {
+        elements.projectList.innerHTML = '<li class="muted">No projects found</li>';
+        return;
+    }
+
+    elements.projectList.innerHTML = projects.map(project => {
+        const projectName = typeof project === 'string' ? project : project?.name;
+        const isActive = state.currentProject?.name === projectName;
+
+        return `
+      <li class="${isActive ? 'active' : ''}" data-project="${projectName}">
+        <div class="project-info">
+          <div class="project-name">${projectName}</div>
+        </div>
+        <div class="project-actions">
+          <button class="btn-icon project-download" data-project="${projectName}" title="Download Project" aria-label="Download Project">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <use href="#icon-download"></use>
+            </svg>
+            <span class="sr-only">Download</span>
+          </button>
+          <button class="btn-icon project-delete" data-project="${projectName}" title="Delete Project" aria-label="Delete Project">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <use href="#icon-delete"></use>
+            </svg>
+            <span class="sr-only">Delete</span>
+          </button>
+        </div>
+      </li>
+    `;
+    }).join('');
+
+    // Add click handlers for project selection
+    elements.projectList.querySelectorAll('li[data-project]').forEach(li => {
+        li.addEventListener('click', (e) => {
+            // Don't select if clicking action buttons
+            if (e.target.closest('.project-actions')) return;
+            selectProject(li.dataset.project);
+        });
+    });
+
+    // Add delete button handlers
+    elements.projectList.querySelectorAll('.project-delete').forEach(btn => {
+        btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            showDeleteConfirmation(btn.dataset.project);
+        });
+    });
+
+    // Add download button handlers
+    elements.projectList.querySelectorAll('.project-download').forEach(btn => {
+        btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            downloadProject(btn.dataset.project);
+        });
+    });
+}
+
+
+
+
+function addMessage(content, type = 'assistant') {
+    const messageDiv = document.createElement('div');
+    messageDiv.className = `message ${type}`;
+
+    // Clean content before rendering
+    let cleanContent = cleanChatContent(content);
+
+    // Render markdown for assistant messages, escape HTML for others
+    let renderedContent;
+    if (type === 'assistant' && typeof marked !== 'undefined') {
+        // Use marked.js to render markdown
+        renderedContent = marked.parse(cleanContent);
+    } else {
+        renderedContent = `<p>${escapeHtml(cleanContent)}</p>`;
+    }
+
+    messageDiv.innerHTML = `<div class="message-content">${renderedContent}</div>`;
+    elements.chatMessages.appendChild(messageDiv);
+    elements.chatMessages.scrollTop = elements.chatMessages.scrollHeight;
+}
+
+/**
+ * Clean chat content by removing:
+ * - Escaped JSON blocks that leaked into text
+ * - Malformed command blocks
+ * - Excessive backslash escapes
+ */
+// Clean content - vanilla mode (just return as-is)
+function cleanChatContent(content) {
+    if (!content || typeof content !== 'string') return content;
+    return content;
+}
+
+function showThinking(text = 'AI is thinking...') {
+    // Remove any existing inline thinking message
+    hideThinking();
+
+    // Create inline thinking message in chat
+    const thinkingMsg = document.createElement('div');
+    thinkingMsg.className = 'message assistant thinking-inline';
+    thinkingMsg.id = 'inlineThinking';
+    thinkingMsg.innerHTML = `
+        <div class="message-content thinking-content">
+            <span class="thinking-dots">...</span>
+            <span class="thinking-text">${text}</span>
+        </div>
+    `;
+    elements.chatMessages.appendChild(thinkingMsg);
+    elements.chatMessages.scrollTop = elements.chatMessages.scrollHeight;
+}
+
+function hideThinking() {
+    const inlineThinking = document.getElementById('inlineThinking');
+    if (inlineThinking) {
+        inlineThinking.remove();
+    }
+    // Also hide the old fixed indicator if it exists
+    const indicator = document.getElementById('thinkingIndicator');
+    if (indicator) {
+        indicator.classList.add('hidden');
+    }
+}
+
+/**
+ * Update session token display in the header
+ */
+function updateSessionTokenDisplay() {
+    let tokenDisplay = document.getElementById('sessionTokenDisplay');
+    if (!tokenDisplay) {
+        // Create the display element if it doesn't exist
+        const header = document.querySelector('.chat-header');
+        if (header) {
+            tokenDisplay = document.createElement('div');
+            tokenDisplay.id = 'sessionTokenDisplay';
+            tokenDisplay.className = 'session-tokens';
+            header.appendChild(tokenDisplay);
+        } else {
+            return;
+        }
+    }
+
+    const s = state.sessionTokens;
+    const avgCost = s.messageCount > 0 ? (s.totalCost / s.messageCount) : 0;
+
+    tokenDisplay.innerHTML = `
+        <span title="Session total cost">Cost $${s.totalCost.toFixed(4)}</span>
+        <span title="Saved from caching">Saved -$${s.totalSavings.toFixed(4)}</span>
+        <span title="Messages this session">Msgs ${s.messageCount}</span>
+        <span title="Average cost per message">~$${avgCost.toFixed(5)}/msg</span>
+    `;
+}
+
+function getTreeStateKey(projectName) {
+    if (!projectName) return null;
+    return `vanilla_tree_state_${projectName}`;
+}
+
+async function deleteFileEntry(projectName, filePath) {
+    try {
+        const res = await fetch(`/api/projects/${projectName}/file?path=${encodeURIComponent(filePath)}`, {
+            method: 'DELETE'
+        });
+        return await res.json();
+    } catch (err) {
+        console.error('Failed to delete file:', err);
+        return { error: err.message };
+    }
+}
+
+async function renameEntry(projectName, fromPath, toPath) {
+    try {
+        const res = await fetch(`/api/projects/${projectName}/rename`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ from: fromPath, to: toPath })
+        });
+        return await res.json();
+    } catch (err) {
+        console.error('Failed to rename entry:', err);
+        return { error: err.message };
+    }
+}
+
+function loadTreeState(projectName) {
+    const key = getTreeStateKey(projectName);
+    if (!key) return new Set();
+    try {
+        const raw = localStorage.getItem(key);
+        if (!raw) return new Set();
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return new Set();
+        return new Set(parsed);
+    } catch (err) {
+        console.warn('Failed to load tree state:', err);
+        return new Set();
+    }
+}
+
+function saveTreeState(projectName) {
+    const key = getTreeStateKey(projectName);
+    if (!key || !state.treeState) return;
+    localStorage.setItem(key, JSON.stringify(Array.from(state.treeState.collapsed)));
+}
+
+function collectFolderPaths(files, parentPath = '') {
+    const paths = [];
+    if (!Array.isArray(files)) return paths;
+    files.forEach((file) => {
+        const currentPath = parentPath ? `${parentPath}/${file.name}` : file.name;
+        if (file.type === 'directory') {
+            paths.push(currentPath);
+            if (file.children) {
+                paths.push(...collectFolderPaths(file.children, currentPath));
+            }
+        }
+    });
+    return paths;
+}
+
+function getFileTypeInfo(fileName) {
+    const ext = (fileName.split('.').pop() || '').toLowerCase();
+    if (ext === 'js' || ext === 'jsx') return { className: 'file-type-js', iconId: 'icon-file-js' };
+    if (ext === 'ts' || ext === 'tsx') return { className: 'file-type-ts', iconId: 'icon-file-ts' };
+    if (ext === 'html' || ext === 'htm') return { className: 'file-type-html', iconId: 'icon-file-html' };
+    if (ext === 'css') return { className: 'file-type-css', iconId: 'icon-file-css' };
+    if (ext === 'md') return { className: 'file-type-md', iconId: 'icon-file-md' };
+    if (ext === 'json') return { className: 'file-type-json', iconId: 'icon-file-json' };
+    if (['png', 'jpg', 'jpeg', 'gif', 'svg', 'webp'].includes(ext)) {
+        return { className: 'file-type-image', iconId: 'icon-file-img' };
+    }
+    return { className: 'file-type-text', iconId: 'icon-file-txt' };
+}
+
+function setAllFoldersCollapsed(collapsed) {
+    if (!state.currentProject) return;
+    const folders = collapsed ? collectFolderPaths(state.currentFiles) : [];
+    state.treeState = { collapsed: new Set(folders) };
+    saveTreeState(state.currentProject.name);
+    renderFileTree(state.currentFiles);
+}
+
+function toggleFolder(path, childrenContainer, toggleBtn) {
+    if (!path || !childrenContainer || !toggleBtn) return;
+    if (!state.treeState) state.treeState = { collapsed: new Set() };
+    const isCollapsed = state.treeState.collapsed.has(path);
+    if (isCollapsed) {
+        state.treeState.collapsed.delete(path);
+    } else {
+        state.treeState.collapsed.add(path);
+    }
+    childrenContainer.classList.toggle('collapsed', !isCollapsed);
+    const icon = toggleBtn.querySelector('use');
+    if (icon) icon.setAttribute('href', `#${isCollapsed ? 'icon-caret-down' : 'icon-caret-right'}`);
+    toggleBtn.setAttribute('aria-label', isCollapsed ? 'Collapse folder' : 'Expand folder');
+    saveTreeState(state.currentProject?.name);
+}
+
+function updateTreeStateAfterRename(fromPath, toPath) {
+    if (!state.treeState?.collapsed) return;
+    const updated = new Set();
+    state.treeState.collapsed.forEach(path => {
+        if (path === fromPath || path.startsWith(`${fromPath}/`)) {
+            updated.add(path.replace(fromPath, toPath));
+        } else {
+            updated.add(path);
+        }
+    });
+    state.treeState.collapsed = updated;
+}
+
+function expandPathInTree(filePath) {
+    if (!filePath || !state.treeState?.collapsed) return;
+    const segments = filePath.split('/');
+    const parents = [];
+    for (let i = 0; i < segments.length - 1; i += 1) {
+        parents.push(segments.slice(0, i + 1).join('/'));
+    }
+    parents.forEach(path => state.treeState.collapsed.delete(path));
+    saveTreeState(state.currentProject?.name);
+}
+
+function filePathExists(files, targetPath, parentPath = '') {
+    if (!files) return false;
+    for (const file of files) {
+        const currentPath = parentPath ? `${parentPath}/${file.name}` : file.name;
+        if (currentPath === targetPath || file.path === targetPath) return true;
+        if (file.type === 'directory' && file.children) {
+            if (filePathExists(file.children, targetPath, currentPath)) return true;
+        }
+    }
+    return false;
+}
+
+function findFirstFilePath(files, parentPath = '') {
+    if (!files) return null;
+    for (const file of files) {
+        const currentPath = parentPath ? `${parentPath}/${file.name}` : file.name;
+        if (file.type === 'directory' && file.children) {
+            const childPath = findFirstFilePath(file.children, currentPath);
+            if (childPath) return childPath;
+        } else if (file.type !== 'directory') {
+            return currentPath;
+        }
+    }
+    return null;
+}
+
+function isHtmlFile(name) {
+    return /\.html?$/i.test(name || '');
+}
+
+function isMarkdownFile(name) {
+    return /\.md$/i.test(name || '');
+}
+
+function isImageFile(name) {
+    return /\.(png|jpg|jpeg|gif|webp|svg)$/i.test(name || '');
+}
+
+function isPreviewableFile(name) {
+    return isHtmlFile(name) || isMarkdownFile(name) || isImageFile(name);
+}
+
+function listHtmlFiles(files, parentPath = '', entries = []) {
+    if (!files) return entries;
+    files.forEach(file => {
+        const currentPath = parentPath ? `${parentPath}/${file.name}` : file.name;
+        if (file.type === 'directory' && file.children) {
+            listHtmlFiles(file.children, currentPath, entries);
+        } else if (isHtmlFile(file.name)) {
+            entries.push({ path: currentPath, name: file.name, depth: parentPath ? parentPath.split('/').length : 0 });
+        }
+    });
+    return entries;
+}
+
+function getPreviewEntryKey(projectName) {
+    return `vanilla_preview_entry_${projectName}`;
+}
+
+function getStoredPreviewEntry(projectName) {
+    if (!projectName) return null;
+    return localStorage.getItem(getPreviewEntryKey(projectName));
+}
+
+function setStoredPreviewEntry(projectName, entryPath) {
+    if (!projectName) return;
+    const key = getPreviewEntryKey(projectName);
+    if (!entryPath) {
+        localStorage.removeItem(key);
+        return;
+    }
+    localStorage.setItem(key, entryPath);
+}
+
+function detectPreviewEntry(files) {
+    const htmlFiles = listHtmlFiles(files);
+    if (htmlFiles.length === 0) return null;
+    const preferred = ['index.html', 'index.htm', 'main.html'];
+    const rootFiles = htmlFiles.filter(f => f.depth === 0);
+    for (const name of preferred) {
+        const match = rootFiles.find(f => f.name.toLowerCase() === name);
+        if (match) return match.path;
+    }
+    if (rootFiles.length > 0) return rootFiles[0].path;
+    return htmlFiles[0].path;
+}
+
+function hideFileContextMenu() {
+    if (!elements.fileContextMenu) return;
+    elements.fileContextMenu.classList.add('hidden');
+    elements.fileContextMenu.innerHTML = '';
+}
+
+function showFileContextMenu(x, y, options) {
+    if (!elements.fileContextMenu) return;
+    const menu = elements.fileContextMenu;
+    menu.innerHTML = options.map(opt => `
+        <button class="${opt.danger ? 'context-danger' : ''}" data-action="${opt.action}">
+            ${escapeHtml(opt.label)}
+        </button>
+    `).join('');
+    menu.style.left = `${x}px`;
+    menu.style.top = `${y}px`;
+    menu.classList.remove('hidden');
+    menu.querySelectorAll('button').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const action = btn.dataset.action;
+            hideFileContextMenu();
+            const opt = options.find(o => o.action === action);
+            if (opt && typeof opt.onSelect === 'function') opt.onSelect();
+        });
+    });
+}
+
+function startInlineRename(rowEl, currentPath) {
+    if (!state.currentProject || !rowEl || !currentPath) return;
+    const nameEl = rowEl.querySelector('.file-name');
+    if (!nameEl) return;
+    const currentName = nameEl.textContent;
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.value = currentName;
+    input.className = 'inline-rename-input';
+    nameEl.replaceWith(input);
+    input.focus();
+    input.select();
+
+    const finish = async (apply) => {
+        const newName = input.value.trim();
+        const parent = currentPath.includes('/') ? currentPath.slice(0, currentPath.lastIndexOf('/')) : '';
+        const newPath = parent ? `${parent}/${newName}` : newName;
+        if (!apply || !newName || newName === currentName) {
+            input.replaceWith(nameEl);
+            return;
+        }
+        const result = await renameEntry(state.currentProject.name, currentPath, newPath);
+        if (result.error) {
+            addMessage(`Rename failed: ${result.error}`, 'system');
+            input.replaceWith(nameEl);
+            return;
+        }
+        updateOpenTabsAfterRename(currentPath, newPath);
+        updateTreeStateAfterRename(currentPath, newPath);
+        const files = await fetchFiles(state.currentProject.name);
+        state.currentFiles = files;
+        renderFileTree(state.currentFiles);
+        addMessage(`Renamed "${currentName}" to "${newName}".`, 'system');
+    };
+
+    input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+            finish(true);
+        } else if (e.key === 'Escape') {
+            finish(false);
+        }
+    });
+    input.addEventListener('blur', () => finish(true));
+}
+
+function renderFileTree(files, container = elements.fileTree, depth = 0, parentPath = '') {
+    if (!container) return;
+    container.innerHTML = '';
+
+    if (!files || files.length === 0) {
+        if (container === elements.fileTree) {
+            container.innerHTML = '<p class="muted">No files found</p>';
+        }
+        return;
+    }
+
+    files.forEach(file => {
+        const node = document.createElement('div');
+        node.className = 'file-node';
+
+        const currentPath = parentPath ? `${parentPath}/${file.name}` : file.name;
+
+        if (file.type === 'directory') {
+            const isCollapsed = state.treeState?.collapsed?.has(currentPath);
+            node.innerHTML = `
+                <div class="file-row folder" data-path="${currentPath}" style="padding-left:${depth * 14}px">
+                    <button class="folder-toggle" type="button" aria-label="${isCollapsed ? 'Expand' : 'Collapse'} folder" data-path="${currentPath}">
+                        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                            <use href="#${isCollapsed ? 'icon-caret-right' : 'icon-caret-down'}"></use>
+                        </svg>
+                    </button>
+                    <span class="file-name">${file.name}</span>
+                </div>
+            `;
+            const childrenContainer = document.createElement('div');
+            childrenContainer.className = `file-children${isCollapsed ? ' collapsed' : ''}`;
+            node.appendChild(childrenContainer);
+            if (file.children) {
+                renderFileTree(file.children, childrenContainer, depth + 1, currentPath);
+            }
+            const toggleBtn = node.querySelector('.folder-toggle');
+            const row = node.querySelector('.file-row.folder');
+            const handleToggle = () => toggleFolder(currentPath, childrenContainer, toggleBtn);
+            toggleBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                handleToggle();
+            });
+            row.addEventListener('click', (e) => {
+                if (e.target.closest('.folder-toggle')) return;
+                handleToggle();
+            });
+            row.addEventListener('contextmenu', (e) => {
+                e.preventDefault();
+                showFileContextMenu(e.clientX, e.clientY, [
+                    {
+                        label: 'New File',
+                        action: 'new-file',
+                        onSelect: () => promptCreateFile(currentPath)
+                    },
+                    {
+                        label: 'New Folder',
+                        action: 'new-folder',
+                        onSelect: () => promptCreateFolder(currentPath)
+                    },
+                    {
+                        label: 'Rename',
+                        action: 'rename',
+                        onSelect: () => startInlineRename(row, currentPath)
+                    },
+                    {
+                        label: 'Delete',
+                        action: 'delete',
+                        danger: true,
+                        onSelect: () => deleteEntry(currentPath)
+                    }
+                ]);
+            });
+        } else {
+            const filePath = file.path || currentPath;
+            const typeInfo = getFileTypeInfo(file.name);
+            node.innerHTML = `
+                <div class="file-row file" data-path="${filePath}" style="padding-left:${(depth * 14) + 16}px">
+                    <span class="file-type-icon ${typeInfo.className}">
+                        <svg viewBox="0 0 24 24" aria-hidden="true">
+                            <use href="#${typeInfo.iconId}"></use>
+                        </svg>
+                    </span>
+                    <span class="file-name">${file.name}</span>
+                </div>
+            `;
+            node.querySelector('.file-row.file').addEventListener('click', () => {
+                openFileTab(filePath, file.name);
+            });
+            node.querySelector('.file-row.file').addEventListener('contextmenu', (e) => {
+                e.preventDefault();
+                const options = [
+                    ...(isPreviewableFile(file.name)
+                        ? [{
+                            label: 'Preview',
+                            action: 'preview',
+                            onSelect: () => openFileTab(filePath, file.name, { mode: 'preview' })
+                        }]
+                        : []),
+                    {
+                        label: 'Rename',
+                        action: 'rename',
+                        onSelect: () => startInlineRename(node.querySelector('.file-row.file'), filePath)
+                    },
+                    {
+                        label: 'Delete',
+                        action: 'delete',
+                        danger: true,
+                        onSelect: () => deleteEntry(filePath)
+                    }
+                ];
+                if (isHtmlFile(file.name)) {
+                    options.splice(1, 0, {
+                        label: 'Set as Preview Entry',
+                        action: 'set-preview-entry',
+                        onSelect: async () => {
+                            if (!state.currentProject) return;
+                            setStoredPreviewEntry(state.currentProject.name, filePath);
+                            await loadProjectPreview(state.currentProject.name, state.currentFiles);
+                            switchToTab('preview');
+                        }
+                    });
+                }
+                showFileContextMenu(e.clientX, e.clientY, options);
+            });
+        }
+
+        container.appendChild(node);
+    });
+}
+
+function hashFileTree(files) {
+    try {
+        return JSON.stringify(files || []);
+    } catch (err) {
+        return '';
+    }
+}
+
+async function refreshFileTreeIfChanged() {
+    if (!state.currentProject) return;
+    if (elements.fileSearchInput && elements.fileSearchInput.value.trim()) return;
+    if (elements.fileSearchResults && !elements.fileSearchResults.classList.contains('hidden')) return;
+    const files = await fetchFiles(state.currentProject.name);
+    const nextHash = hashFileTree(files);
+    if (nextHash && nextHash !== state.lastFileTreeHash) {
+        state.currentFiles = files;
+        state.lastFileTreeHash = nextHash;
+        renderFileTree(state.currentFiles);
+    }
+}
+
+function startAutoRefresh() {
+    if (state.autoRefreshTimer) return;
+    state.autoRefreshTimer = setInterval(async () => {
+        await refreshFileTreeIfChanged();
+        if (elements.historyView && !elements.historyView.classList.contains('hidden')) {
+            loadHistoryList();
+        }
+    }, 5000);
+}
+
+function updateOpenTabsAfterRename(fromPath, toPath) {
+    const updatedTabs = [];
+    let activeTabId = state.activeTabId;
+    state.openTabs.forEach(tab => {
+        if (!tab.path) {
+            updatedTabs.push(tab);
+            return;
+        }
+        if (tab.path === fromPath || tab.path.startsWith(`${fromPath}/`)) {
+            const newPath = tab.path.replace(fromPath, toPath);
+            const newId = getTabId(newPath);
+            const oldId = tab.id;
+            tab.path = newPath;
+            tab.name = newPath.split('/').pop();
+            tab.id = newId;
+            if (activeTabId === oldId) activeTabId = newId;
+        }
+        updatedTabs.push(tab);
+    });
+    state.openTabs = updatedTabs;
+    state.activeTabId = activeTabId;
+    renderFileTabs();
+}
+
+async function promptRenameEntry(currentPath) {
+    if (!state.currentProject) return;
+    const currentName = currentPath.split('/').pop();
+    const newName = await promptModal({
+        title: `Rename "${currentName}"`,
+        label: 'New name:',
+        defaultValue: currentName,
+        confirmLabel: 'Rename',
+        validate: (value) => value.length > 0 && value !== currentName
+    });
+    if (!newName || newName === currentName) return;
+    const parent = currentPath.includes('/') ? currentPath.slice(0, currentPath.lastIndexOf('/')) : '';
+    const newPath = parent ? `${parent}/${newName}` : newName;
+    const result = await renameEntry(state.currentProject.name, currentPath, newPath);
+    if (result.error) {
+        addMessage(`Rename failed: ${result.error}`, 'system');
+        return;
+    }
+    updateOpenTabsAfterRename(currentPath, newPath);
+    updateTreeStateAfterRename(currentPath, newPath);
+    const files = await fetchFiles(state.currentProject.name);
+    state.currentFiles = files;
+    renderFileTree(state.currentFiles);
+    addMessage(`Renamed "${currentName}" to "${newName}".`, 'system');
+}
+
+async function promptCreateFile(folderPath = '') {
+    if (!state.currentProject) return;
+    const name = await promptModal({
+        title: 'New File',
+        label: 'New file name:',
+        placeholder: 'example.txt',
+        confirmLabel: 'Create',
+        validate: (value) => value.length > 0
+    });
+    if (!name) return;
+    const path = folderPath ? `${folderPath}/${name}` : name;
+    const result = await createFile(state.currentProject.name, path, '');
+    if (result.error) {
+        addMessage(`Create file failed: ${result.error}`, 'system');
+        return;
+    }
+    const files = await fetchFiles(state.currentProject.name);
+    state.currentFiles = files;
+    renderFileTree(state.currentFiles);
+    addMessage(`Created ${path}.`, 'system');
+    openFileTab(path, name);
+}
+
+async function promptCreateFolder(folderPath = '') {
+    if (!state.currentProject) return;
+    const name = await promptModal({
+        title: 'New Folder',
+        label: 'New folder name:',
+        placeholder: 'new-folder',
+        confirmLabel: 'Create',
+        validate: (value) => value.length > 0
+    });
+    if (!name) return;
+    const path = folderPath ? `${folderPath}/${name}` : name;
+    const result = await createFolder(state.currentProject.name, path);
+    if (result.error) {
+        addMessage(`Create folder failed: ${result.error}`, 'system');
+        return;
+    }
+    const files = await fetchFiles(state.currentProject.name);
+    state.currentFiles = files;
+    renderFileTree(state.currentFiles);
+    addMessage(`Created folder ${path}.`, 'system');
+}
+
+async function deleteEntry(entryPath) {
+    if (!state.currentProject) return;
+    const confirmed = await confirmModal(`Delete "${entryPath}"?`, 'Delete');
+    if (!confirmed) return;
+    const result = await deleteFileEntry(state.currentProject.name, entryPath);
+    if (result.error) {
+        addMessage(`Delete failed: ${result.error}`, 'system');
+        return;
+    }
+    const files = await fetchFiles(state.currentProject.name);
+    state.currentFiles = files;
+    renderFileTree(state.currentFiles);
+    addMessage(`Deleted ${entryPath}.`, 'system');
+}
+
+async function loadFilePreview(filePath) {
+    if (!state.currentProject) return;
+
+    const result = await fetchFileContent(state.currentProject.name, filePath);
+    const codeView = document.getElementById('filePreview');
+    const appPreview = document.getElementById('appPreview');
+    const contentEl = document.getElementById('fileContent');
+    const pathEl = document.getElementById('filePath');
+
+    // Load File Preview
+    if (filePath.endsWith('.png') || filePath.endsWith('.jpg')) {
+        // Image handling (simple)
+        elements.filePreview.classList.remove('hidden');
+        elements.appPreview.classList.add('hidden');
+        elements.fileTree.classList.add('hidden'); // Optional: hide tree if needed, or keep
+
+        const contentEl = document.getElementById('fileContent');
+        contentEl.innerHTML = `<img src="/api/projects/${state.currentProject.name}/file?path=${encodeURIComponent(filePath)}" style="max-width:100%">`;
+    } else {
+        // Text/Code handling
+        try {
+            const res = await fetch(`/api/projects/${state.currentProject.name}/file?path=${encodeURIComponent(filePath)}`);
+            const data = await res.json();
+
+            elements.filePreview.classList.remove('hidden');
+            elements.appPreview.classList.add('hidden');
+
+            const pathEl = document.getElementById('filePath');
+            pathEl.textContent = filePath;
+
+            const fileContentEl = document.getElementById('fileContent');
+            const markdownContentEl = document.getElementById('markdownContent');
+
+            if (filePath.endsWith('.md')) {
+                // MARKDOWN MODE
+                if (fileContentEl && fileContentEl.parentElement) fileContentEl.parentElement.classList.add('hidden');
+                if (markdownContentEl) {
+                    markdownContentEl.classList.remove('hidden');
+                    if (typeof marked !== 'undefined') {
+                        markdownContentEl.innerHTML = marked.parse(data.content);
+                    } else {
+                        markdownContentEl.textContent = data.content;
+                    }
+                }
+            } else {
+                // CODE MODE
+                if (markdownContentEl) markdownContentEl.classList.add('hidden');
+                if (fileContentEl && fileContentEl.parentElement) fileContentEl.parentElement.classList.remove('hidden');
+                if (fileContentEl) fileContentEl.textContent = data.content;
+            }
+
+        } catch (e) {
+            console.error('Error loading file:', e);
+        }
+    }
+}
+
+// ============================================================
+// SEARCH
+// ============================================================
+
+async function performFileSearch(query) {
+    if (!state.currentProject || !elements.fileSearchResults) return;
+
+    if (!query) {
+        elements.fileSearchResults.classList.add('hidden');
+        elements.fileSearchResults.innerHTML = '';
+        return;
+    }
+
+    try {
+        const res = await fetch(`/api/projects/${state.currentProject.name}/search?q=${encodeURIComponent(query)}`);
+        const data = await res.json();
+        if (data.error) {
+            renderSearchResults([{ error: data.error }]);
+            return;
+        }
+        renderSearchResults(data.results || []);
+    } catch (err) {
+        renderSearchResults([{ error: err.message }]);
+    }
+}
+
+function renderSearchResults(results) {
+    if (!elements.fileSearchResults) return;
+    elements.fileSearchResults.classList.remove('hidden');
+
+    if (!results || results.length === 0) {
+        elements.fileSearchResults.innerHTML = '<div class="muted">No matches.</div>';
+        return;
+    }
+
+    if (results[0].error) {
+        elements.fileSearchResults.innerHTML = `<div class="muted">${escapeHtml(results[0].error)}</div>`;
+        return;
+    }
+
+    elements.fileSearchResults.innerHTML = results.map(r => `
+        <div class="search-result" data-path="${encodeURIComponent(r.path)}">
+            <span class="search-path">${escapeHtml(r.path)}</span>
+            <span class="search-line">Line ${r.line}, Col ${r.column}: ${escapeHtml(r.text)}</span>
+        </div>
+    `).join('');
+
+    elements.fileSearchResults.querySelectorAll('.search-result').forEach(item => {
+        item.addEventListener('click', () => {
+            const path = decodeURIComponent(item.dataset.path || '');
+            if (!path) return;
+            if (typeof openFileTab === 'function') {
+                const name = path.split('/').pop();
+                openFileTab(path, name);
+            } else {
+                loadFilePreview(path);
+            }
+        });
+    });
+}
+
+// ============================================================
+// TERMINAL
+// ============================================================
+
+function appendTerminalLine(text, type = 'stdout') {
+    if (!elements.terminalOutput) return;
+    const span = document.createElement('span');
+    if (type === 'stderr') span.className = 'stderr';
+    if (type === 'system') span.className = 'system';
+    span.textContent = text;
+    elements.terminalOutput.appendChild(span);
+    elements.terminalOutput.scrollTop = elements.terminalOutput.scrollHeight;
+}
+
+function connectTerminalWebSocket() {
+    if (state.terminalWs && state.terminalWs.readyState === WebSocket.OPEN) return;
+
+    const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    state.terminalWs = new WebSocket(`${protocol}//${location.host}/ws/terminal`);
+
+    state.terminalWs.onopen = () => {
+        if (state.terminalQueue.length > 0) {
+            state.terminalQueue.forEach(payload => state.terminalWs.send(payload));
+            state.terminalQueue = [];
+        }
+        appendTerminalLine('Connected to terminal.\n', 'system');
+    };
+
+    state.terminalWs.onmessage = (event) => {
+        try {
+            const data = JSON.parse(event.data);
+            if (data.type === 'terminal_output') {
+                appendTerminalLine(data.content, data.stream);
+            } else if (data.type === 'terminal_error') {
+                appendTerminalLine(`${data.message}\n`, 'stderr');
+            } else if (data.type === 'terminal_exit') {
+                const suffix = data.truncated ? ' (terminated)' : '';
+                appendTerminalLine(`\n[exit ${data.code}${suffix}]\n`, 'system');
+            }
+        } catch (err) {
+            appendTerminalLine(`Terminal error: ${err.message}\n`, 'stderr');
+        }
+    };
+
+    state.terminalWs.onclose = () => {
+        appendTerminalLine('Terminal disconnected.\n', 'system');
+    };
+}
+
+function runTerminalCommand() {
+    if (!elements.terminalCommand) return;
+    const command = elements.terminalCommand.value.trim();
+    if (!command) return;
+
+    if (!state.currentProject) {
+        appendTerminalLine('Select a project before running commands.\n', 'system');
+        return;
+    }
+
+    const payload = JSON.stringify({
+        type: 'run',
+        project: state.currentProject.name,
+        command,
+        requestId: ++state.terminalRequestId
+    });
+
+    elements.terminalCommand.value = '';
+    appendTerminalLine(`$ ${command}\n`, 'system');
+
+    if (state.terminalWs && state.terminalWs.readyState === WebSocket.OPEN) {
+        state.terminalWs.send(payload);
+    } else {
+        state.terminalQueue.push(payload);
+        connectTerminalWebSocket();
+    }
+}
+
+// ============================================================
+// FILE TABS SYSTEM
+// ============================================================
+
+function getTabId(filePath) {
+    return 'tab-' + filePath.replace(/[^a-zA-Z0-9]/g, '-');
+}
+
+function getTabsStorageKey(projectName) {
+    return projectName ? `vanilla_open_tabs_${projectName}` : null;
+}
+
+function getActiveTabStorageKey(projectName) {
+    return projectName ? `vanilla_active_tab_${projectName}` : null;
+}
+
+function saveTabState() {
+    if (!state.currentProject) return;
+    const projectName = state.currentProject.name;
+    const tabsKey = getTabsStorageKey(projectName);
+    const activeKey = getActiveTabStorageKey(projectName);
+    if (!tabsKey || !activeKey) return;
+
+    const paths = state.openTabs.map(tab => tab.path).filter(Boolean);
+    localStorage.setItem(tabsKey, JSON.stringify(paths));
+
+    let activePath = 'preview';
+    if (state.activeTabId !== 'preview') {
+        const activeTab = state.openTabs.find(t => t.id === state.activeTabId);
+        if (activeTab?.path) activePath = activeTab.path;
+    }
+    localStorage.setItem(activeKey, activePath);
+}
+
+function loadTabState(projectName) {
+    const tabsKey = getTabsStorageKey(projectName);
+    const activeKey = getActiveTabStorageKey(projectName);
+    if (!tabsKey || !activeKey) return { paths: [], activePath: 'preview' };
+
+    let paths = [];
+    try {
+        const raw = localStorage.getItem(tabsKey);
+        if (raw) paths = JSON.parse(raw) || [];
+    } catch (err) {
+        console.warn('Failed to load tab state:', err);
+    }
+
+    const defaultTab = state.ui?.defaultTab || 'preview';
+    const allowPreview = state.ui?.showPreviewTab !== false;
+    const fallbackTab = (defaultTab === 'preview' && allowPreview) ? 'preview' : '';
+    const activePath = localStorage.getItem(activeKey) || fallbackTab;
+    return { paths, activePath };
+}
+
+function openFileTab(filePath, fileName = null, options = {}) {
+    const tabId = getTabId(filePath);
+    const existingTab = state.openTabs.find(t => t.id === tabId);
+    if (existingTab) {
+        if (options.mode) {
+            state.tabViewModes[tabId] = options.mode;
+        }
+        switchToTab(tabId);
+        return;
+    }
+    const newTab = {
+        id: tabId,
+        path: filePath,
+        name: fileName || filePath.split('/').pop(),
+        type: 'file',
+        dirty: false,
+        content: null
+    };
+    state.openTabs.push(newTab);
+    state.tabViewModes[tabId] = options.mode || state.tabViewModes[tabId] || 'edit';
+    renderFileTabs();
+    switchToTab(tabId);
+}
+
+function getActiveFileTab() {
+    return state.openTabs.find(t => t.id === state.activeTabId) || null;
+}
+
+function setEditMode(enabled, options = {}) {
+    const { skipReload = false, preserveView = false } = options;
+    const editor = elements.fileEditor;
+    const contentWrapper = elements.fileContentWrapper;
+    const markdownContent = elements.markdownContent;
+    if (!editor || !contentWrapper || !elements.editFileBtn || !elements.saveFileBtn || !elements.cancelEditBtn) {
+        return;
+    }
+
+    if (!enabled) {
+        const activeTab = getActiveFileTab();
+        if (activeTab?.path) {
+            state.tabViewModes[getTabId(activeTab.path)] = 'preview';
+        }
+        editor.classList.add('hidden');
+        elements.saveFileBtn.classList.add('hidden');
+        elements.cancelEditBtn.classList.add('hidden');
+        elements.editFileBtn.classList.remove('hidden');
+        if (!preserveView) {
+            if (activeTab?.path) {
+                if (activeTab.path.endsWith('.md')) {
+                    if (markdownContent) markdownContent.classList.remove('hidden');
+                    contentWrapper.classList.add('hidden');
+                } else {
+                    contentWrapper.classList.remove('hidden');
+                    if (markdownContent) markdownContent.classList.add('hidden');
+                }
+            } else {
+                contentWrapper.classList.remove('hidden');
+                if (markdownContent) markdownContent.classList.add('hidden');
+            }
+        }
+        state.editingFile = null;
+        if (activeTab?.path && !skipReload) {
+            loadTabContent(activeTab.path);
+        }
+        return;
+    }
+
+    const activeTab = getActiveFileTab();
+    if (!activeTab || !activeTab.path) return;
+    state.tabViewModes[getTabId(activeTab.path)] = 'edit';
+    editor.value = activeTab.content || '';
+    editor.classList.remove('hidden');
+    elements.saveFileBtn.classList.remove('hidden');
+    elements.cancelEditBtn.classList.remove('hidden');
+    elements.editFileBtn.classList.add('hidden');
+    contentWrapper.classList.add('hidden');
+    if (markdownContent) markdownContent.classList.add('hidden');
+    state.editingFile = activeTab.path;
+}
+
+function resetEditorIfActiveFileChanged(filePath) {
+    if (state.editingFile && state.editingFile !== filePath) {
+        setEditMode(false, { skipReload: true, preserveView: true });
+    }
+}
+
+function switchToTab(tabId) {
+    if (tabId === 'preview' && state.ui.showPreviewTab === false) {
+        return;
+    }
+    if (state.editingFile && tabId !== state.activeTabId) {
+        setEditMode(false, { skipReload: true, preserveView: true });
+    }
+    state.activeTabId = tabId;
+    const allTabs = document.querySelectorAll('.file-tab');
+    allTabs.forEach(tab => {
+        tab.classList.toggle('active', tab.dataset.tabId === tabId);
+    });
+    const filePreview = document.getElementById('filePreview');
+    const appPreview = document.getElementById('appPreview');
+    const placeholderPreview = document.querySelector('.placeholder-preview');
+    const previewHeader = document.querySelector('.preview-header');
+
+    if (tabId === 'preview') {
+        setEditMode(false, { skipReload: true, preserveView: true });
+        if (elements.editFileBtn) elements.editFileBtn.classList.add('hidden');
+        if (elements.renameFileBtn) elements.renameFileBtn.classList.add('hidden');
+        if (filePreview) filePreview.classList.add('hidden');
+        if (appPreview && state.currentProject) {
+            appPreview.classList.remove('hidden');
+            if (placeholderPreview) placeholderPreview.classList.add('hidden');
+        }
+        if (previewHeader) previewHeader.classList.remove('hidden');
+        if (state.currentProject) {
+            loadProjectPreview(state.currentProject.name, state.currentFiles);
+        }
+    } else {
+        const tab = state.openTabs.find(t => t.id === tabId);
+        if (tab) loadTabContent(tab.path);
+        if (previewHeader) previewHeader.classList.add('hidden');
+    }
+    saveTabState();
+}
+
+function closeTab(tabId) {
+    if (tabId === 'preview') return;
+    const tabIndex = state.openTabs.findIndex(t => t.id === tabId);
+    if (tabIndex === -1) return;
+    state.openTabs.splice(tabIndex, 1);
+    if (state.activeTabId === tabId) {
+        if (state.openTabs.length > 0) {
+            switchToTab(state.openTabs[state.openTabs.length - 1].id);
+        } else {
+            switchToTab('preview');
+        }
+    }
+    renderFileTabs();
+    saveTabState();
+}
+
+async function loadTabContent(filePath) {
+    if (!state.currentProject) return;
+    const filePreview = document.getElementById('filePreview');
+    const appPreview = document.getElementById('appPreview');
+    const placeholderPreview = document.querySelector('.placeholder-preview');
+    const filePreviewFrame = document.getElementById('filePreviewFrame');
+    const tabId = getTabId(filePath);
+    const getViewMode = () => state.tabViewModes[tabId] || 'edit';
+    if (filePreview) filePreview.classList.remove('hidden');
+    if (appPreview) appPreview.classList.add('hidden');
+    if (placeholderPreview) placeholderPreview.classList.add('hidden');
+    if (filePreviewFrame) {
+        filePreviewFrame.classList.add('hidden');
+        filePreviewFrame.removeAttribute('src');
+    }
+
+    if (isImageFile(filePath)) {
+        state.tabViewModes[tabId] = 'preview';
+        setEditMode(false, { skipReload: true });
+        if (elements.editFileBtn) elements.editFileBtn.classList.add('hidden');
+        if (elements.renameFileBtn) elements.renameFileBtn.classList.remove('hidden');
+        const contentEl = document.getElementById('fileContent');
+        const markdownEl = document.getElementById('markdownContent');
+        const pathEl = document.getElementById('filePath');
+        if (pathEl) pathEl.textContent = filePath;
+        if (markdownEl) markdownEl.classList.add('hidden');
+        if (contentEl && contentEl.parentElement) {
+            contentEl.parentElement.classList.remove('hidden');
+            contentEl.innerHTML = `<img src="/api/projects/${state.currentProject.name}/file?path=${encodeURIComponent(filePath)}" style="max-width:100%">`;
+        }
+    } else {
+        try {
+            const res = await fetch(`/api/projects/${state.currentProject.name}/file?path=${encodeURIComponent(filePath)}`);
+            const data = await res.json();
+            const pathEl = document.getElementById('filePath');
+            const fileContentEl = document.getElementById('fileContent');
+            const markdownContentEl = document.getElementById('markdownContent');
+            if (pathEl) pathEl.textContent = filePath;
+            if (isHtmlFile(filePath) && getViewMode() === 'preview') {
+                resetEditorIfActiveFileChanged(filePath);
+                if (elements.editFileBtn) elements.editFileBtn.classList.remove('hidden');
+                if (elements.renameFileBtn) elements.renameFileBtn.classList.remove('hidden');
+                if (markdownContentEl) markdownContentEl.classList.add('hidden');
+                if (fileContentEl && fileContentEl.parentElement) fileContentEl.parentElement.classList.add('hidden');
+                if (filePreviewFrame) {
+                    filePreviewFrame.classList.remove('hidden');
+                    filePreviewFrame.src = `/projects/${state.currentProject.name}/${filePath}`;
+                }
+                setEditMode(false, { skipReload: true, preserveView: true });
+                const tab = state.openTabs.find(t => t.id === tabId);
+                if (tab) tab.content = data.content;
+                return;
+            }
+            if (isMarkdownFile(filePath)) {
+                resetEditorIfActiveFileChanged(filePath);
+                if (elements.editFileBtn) elements.editFileBtn.classList.remove('hidden');
+                if (elements.renameFileBtn) elements.renameFileBtn.classList.remove('hidden');
+                if (fileContentEl && fileContentEl.parentElement) fileContentEl.parentElement.classList.add('hidden');
+                if (markdownContentEl) {
+                    markdownContentEl.classList.remove('hidden');
+                    markdownContentEl.innerHTML = typeof marked !== 'undefined' ? marked.parse(data.content) : data.content;
+                }
+            } else {
+                resetEditorIfActiveFileChanged(filePath);
+                if (elements.editFileBtn) elements.editFileBtn.classList.remove('hidden');
+                if (elements.renameFileBtn) elements.renameFileBtn.classList.remove('hidden');
+                if (markdownContentEl) markdownContentEl.classList.add('hidden');
+                if (fileContentEl && fileContentEl.parentElement) {
+                    fileContentEl.parentElement.classList.remove('hidden');
+                    fileContentEl.textContent = data.content;
+                }
+            }
+            const tab = state.openTabs.find(t => t.id === tabId);
+            if (tab) tab.content = data.content;
+            if (getViewMode() === 'preview') {
+                setEditMode(false, { skipReload: true, preserveView: true });
+            } else {
+                setEditMode(true);
+            }
+        } catch (e) {
+            console.error('Error loading file:', e);
+        }
+    }
+}
+
+async function saveActiveFileEdits() {
+    if (!state.currentProject || !state.editingFile || !elements.fileEditor) return;
+    const filePath = state.editingFile;
+    const content = elements.fileEditor.value;
+    const result = await createFile(state.currentProject.name, filePath, content);
+    if (result.error) {
+        addMessage(`Save failed: ${result.error}`, 'system');
+        return;
+    }
+    const tabId = getTabId(filePath);
+    const tab = state.openTabs.find(t => t.id === tabId);
+    if (tab) tab.content = content;
+    setEditMode(false, { skipReload: true, preserveView: true });
+    await loadTabContent(filePath);
+    addMessage(`Saved ${filePath}.`, 'system');
+}
+
+function renderFileTabs() {
+    const container = document.getElementById('fileTabsContainer');
+    if (!container) return;
+    let html = '';
+    const allowPreview = state.ui.showPreviewTab !== false;
+    const previewActive = state.activeTabId === 'preview';
+    if (allowPreview) {
+        html += `<div class="file-tab ${previewActive ? 'active' : ''}" data-tab-id="preview" data-type="preview"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-open"></use></svg><span class="file-tab-name">Preview</span></div>`;
+    }
+    state.openTabs.forEach(tab => {
+        const isActive = state.activeTabId === tab.id;
+        html += `<div class="file-tab ${isActive ? 'active' : ''} ${tab.dirty ? 'dirty' : ''}" data-tab-id="${tab.id}" data-type="file"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-file"></use></svg><span class="file-tab-name">${tab.name}</span><span class="file-tab-close" data-tab-id="${tab.id}"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-close"></use></svg></span></div>`;
+    });
+    container.innerHTML = html;
+    container.querySelectorAll('.file-tab').forEach(tab => {
+        tab.addEventListener('click', (e) => {
+            if (e.target.closest('.file-tab-close')) return;
+            switchToTab(tab.dataset.tabId);
+        });
+    });
+    container.querySelectorAll('.file-tab[data-type="file"]').forEach(tabEl => {
+        tabEl.addEventListener('contextmenu', (e) => {
+            e.preventDefault();
+            const tabId = tabEl.dataset.tabId;
+            const tab = state.openTabs.find(t => t.id === tabId);
+            if (!tab) return;
+            const name = tab.name || tab.path || '';
+            if (!isPreviewableFile(name)) return;
+            const viewMode = state.tabViewModes[tabId] || 'edit';
+            const options = [];
+            if (viewMode === 'preview') {
+                options.push({
+                    label: 'Edit',
+                    action: 'edit',
+                    onSelect: () => {
+                        state.tabViewModes[tabId] = 'edit';
+                        loadTabContent(tab.path);
+                    }
+                });
+            } else {
+                options.push({
+                    label: 'Preview',
+                    action: 'preview',
+                    onSelect: () => {
+                        state.tabViewModes[tabId] = 'preview';
+                        loadTabContent(tab.path);
+                    }
+                });
+            }
+            showFileContextMenu(e.clientX, e.clientY, options);
+        });
+    });
+    container.querySelectorAll('.file-tab-close').forEach(closeBtn => {
+        closeBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            closeTab(closeBtn.dataset.tabId);
+        });
+    });
+}
+
+
+// ============================================================
+// ACTIONS
+// ============================================================
+
+async function selectProject(projectName) {
+    const project = state.projects.find(p => (typeof p === 'string' ? p : p?.name) === projectName);
+    if (!project) return;
+
+    state.currentProject = { name: projectName };
+    localStorage.setItem('vanilla_last_project', projectName);
+
+    // Clear open tabs when switching projects
+    state.openTabs = [];
+    state.activeTabId = 'preview';
+    renderFileTabs();
+
+    // Update UI
+    renderProjects(state.projects);
+    // Update Badge
+    if (elements.currentProjectName) {
+        elements.currentProjectName.textContent = projectName;
+    }
+
+    // Switch to files tab
+    switchTab('files');
+
+    // Load files
+    const files = await fetchFiles(projectName);
+    state.currentFiles = files;
+    state.lastFileTreeHash = hashFileTree(state.currentFiles);
+    state.treeState = { collapsed: loadTreeState(projectName) };
+    const { paths: savedTabs, activePath } = loadTabState(projectName);
+    const validTabs = savedTabs.filter(path => filePathExists(state.currentFiles, path));
+    state.openTabs = validTabs.map(path => ({
+        id: getTabId(path),
+        path,
+        name: path.split('/').pop(),
+        type: 'file',
+        dirty: false,
+        content: null
+    }));
+    const allowPreview = state.ui.showPreviewTab !== false;
+    let restoredActiveId = allowPreview ? 'preview' : '';
+    if (activePath && activePath !== 'preview' && filePathExists(state.currentFiles, activePath)) {
+        restoredActiveId = getTabId(activePath);
+        expandPathInTree(activePath);
+    }
+    if (!allowPreview && restoredActiveId === 'preview') {
+        restoredActiveId = '';
+    }
+    if (!activePath && state.ui.defaultTab === 'file' && state.openTabs.length === 0) {
+        const firstPath = findFirstFilePath(state.currentFiles);
+        if (firstPath) {
+            const name = firstPath.split('/').pop();
+            state.openTabs.push({
+                id: getTabId(firstPath),
+                path: firstPath,
+                name,
+                type: 'file',
+                dirty: false,
+                content: null
+            });
+            restoredActiveId = getTabId(firstPath);
+            expandPathInTree(firstPath);
+        }
+    }
+    if (!restoredActiveId) {
+        if (state.openTabs.length > 0) {
+            restoredActiveId = state.openTabs[0].id;
+        } else if (allowPreview) {
+            restoredActiveId = 'preview';
+        }
+    }
+    state.activeTabId = restoredActiveId;
+    renderFileTree(state.currentFiles);
+    renderFileTabs();
+
+    if (elements.fileSearchInput) elements.fileSearchInput.value = '';
+    if (elements.fileSearchResults) {
+        elements.fileSearchResults.classList.add('hidden');
+        elements.fileSearchResults.innerHTML = '';
+    }
+
+    switchToTab(state.activeTabId);
+
+    // Add system message
+    addMessage(`Switched to project: ${projectName}.`, 'system');
+
+    saveTabState();
+    startAutoRefresh();
+    sendWsPayload({ type: 'watch_project', project: projectName });
+}
+
+async function loadProjectPreview(projectName, files = null) {
+    if (elements.appPreview && elements.placeholderPreview) {
+        // Fetch files if not provided
+        if (!files) {
+            files = await fetchFiles(projectName);
+        }
+
+        // Helper to show placeholder
+        const showPlaceholder = (title, msg) => {
+            elements.appPreview.classList.add('hidden');
+            elements.placeholderPreview.classList.remove('hidden');
+            elements.placeholderPreview.innerHTML = `
+                 <div class="placeholder-content">
+                     <h3>${title}</h3>
+                     <p>${msg}</p>
+                 </div>
+             `;
+        };
+
+        const storedEntry = getStoredPreviewEntry(projectName);
+        const validStoredEntry = storedEntry && filePathExists(files, storedEntry);
+        const previewEntry = validStoredEntry ? storedEntry : detectPreviewEntry(files);
+
+        if (!previewEntry) {
+            showPlaceholder('No preview yet', 'Add an HTML file or set a preview entry.');
+            return;
+        }
+
+        // Show Preview (Logic to reload if already visible)
+        elements.placeholderPreview.classList.add('hidden');
+        elements.appPreview.classList.remove('hidden');
+
+        const rootEntries = new Set(['index.html', 'index.htm', 'main.html']);
+        const isRootEntry = previewEntry && !previewEntry.includes('/') && rootEntries.has(previewEntry.toLowerCase());
+        const previewUrl = isRootEntry
+            ? `/projects/${projectName}/`
+            : `/projects/${projectName}/${previewEntry}`;
+
+        // If src is already set to this project, reload instead of resetting
+        // This prevents flickering and maintains scroll position if possible, 
+        // though full reload is safer for fresh content.
+        if (elements.appPreview.src.includes(previewUrl)) {
+            elements.appPreview.contentWindow.location.reload();
+        } else {
+            elements.appPreview.src = previewUrl;
+        }
+
+        // Inject Editor Runtime on load
+        elements.appPreview.onload = () => {
+            try {
+                const doc = elements.appPreview.contentDocument;
+                if (!doc) return;
+
+                const script = doc.createElement('script');
+                script.src = '/scripts/editor-runtime.js';
+                script.onload = () => {
+                    // Sync design mode state
+                    if (window.designModeActive) {
+                        elements.appPreview.contentWindow.postMessage({ type: 'TOGGLE_DESIGN_MODE', payload: true }, '*');
+                    }
+                };
+                doc.body.appendChild(script);
+            } catch (e) {
+                console.warn('Cannot inject editor runtime (likely cross-origin restriction or 404):', e);
+            }
+        };
+
+        // Update URL bar if exists
+        const urlInput = document.querySelector('.url-input');
+        if (urlInput) urlInput.value = `localhost:3456${previewUrl}`;
+    }
+}
+
+
+// Global Design Mode State
+window.designModeActive = false;
+
+window.toggleDesignMode = function () {
+    window.designModeActive = !window.designModeActive;
+    const btn = document.getElementById('toggleDesignBtn');
+    if (btn) btn.classList.toggle('active', window.designModeActive);
+
+    const iframe = document.getElementById('appPreview');
+    if (iframe && iframe.contentWindow) {
+        iframe.contentWindow.postMessage({ type: 'TOGGLE_DESIGN_MODE', payload: window.designModeActive }, '*');
+    }
+
+    // Visual feedback
+    if (window.designModeActive) {
+        addMessage('Design mode active. Click elements in preview to select.', 'system');
+    }
+};
+
+// State for WYSIWYG Editor
+window.wysiwygState = {
+    selectedElement: null, // { tagName, id, className }
+    currentStyles: {}
+};
+
+// Message Listener for Editor
+window.addEventListener('message', (event) => {
+    if (event.data.type === 'ELEMENT_SELECTED') {
+        const { tagName, id, className, innerText, isInput } = event.data.payload;
+
+        // Store selection
+        window.wysiwygState.selectedElement = { tagName, id, className };
+
+        // Build selector string
+        let selector = tagName.toLowerCase();
+        if (id) selector += `#${id}`;
+        if (className) selector += `.${className.split(' ').filter(c => c).join('.')}`;
+
+        // Update Property Panel UI
+        const panel = document.getElementById('propertyPanel');
+        const tagNameEl = document.getElementById('propTagName');
+        const selectorEl = document.getElementById('propSelector');
+        const textContentEl = document.getElementById('propTextContent');
+
+        if (panel && tagNameEl && selectorEl) {
+            panel.classList.remove('hidden');
+            tagNameEl.textContent = `<${tagName.toLowerCase()}>`;
+            selectorEl.textContent = selector;
+        }
+        if (textContentEl) {
+            textContentEl.value = innerText || '';
+            textContentEl.dataset.isInput = isInput ? 'true' : 'false';
+        }
+
+        // Request computed styles from iframe
+        const iframe = document.getElementById('appPreview');
+        if (iframe && iframe.contentWindow) {
+            iframe.contentWindow.postMessage({ type: 'GET_STYLES' }, '*');
+        }
+
+        addMessage(`Selected: ${selector}`, 'system');
+    }
+
+    if (event.data.type === 'ELEMENT_STYLES') {
+        const styles = event.data.payload;
+        window.wysiwygState.currentStyles = styles;
+
+        // Populate inputs
+        const bgColor = document.getElementById('propBgColor');
+        const bgTransparent = document.getElementById('propBgTransparent');
+        const textColor = document.getElementById('propTextColor');
+        const textTransparent = document.getElementById('propTextTransparent');
+        const fontSize = document.getElementById('propFontSize');
+        const fontSizeValue = document.getElementById('propFontSizeValue');
+        const padding = document.getElementById('propPadding');
+        const borderRadius = document.getElementById('propBorderRadius');
+
+        if (bgColor) {
+            const bgHex = rgbToHex(styles.backgroundColor);
+            const isTransparent = !bgHex;
+            if (bgTransparent) {
+                bgTransparent.checked = isTransparent;
+            }
+            bgColor.disabled = isTransparent;
+            if (!isTransparent) {
+                bgColor.value = bgHex;
+            }
+        }
+        if (textColor) {
+            const textHex = rgbToHex(styles.color);
+            const isTransparent = !textHex;
+            if (textTransparent) {
+                textTransparent.checked = isTransparent;
+            }
+            textColor.disabled = isTransparent;
+            if (!isTransparent) {
+                textColor.value = textHex;
+            }
+        }
+        if (fontSize && styles.fontSize) {
+            const size = parseInt(styles.fontSize);
+            fontSize.value = size;
+            if (fontSizeValue) fontSizeValue.textContent = `${size}px`;
+        }
+        if (padding && styles.padding) {
+            padding.value = parseInt(styles.padding) || 0;
+        }
+        if (borderRadius && styles.borderRadius) {
+            borderRadius.value = parseInt(styles.borderRadius) || 0;
+        }
+    }
+});
+
+// Helper: RGB to Hex
+function rgbToHex(rgb) {
+    if (!rgb || rgb === 'transparent' || rgb === 'rgba(0, 0, 0, 0)') return null;
+    const match = rgb.match(/^rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([0-9.]+))?\)/);
+    if (!match) return null;
+    if (match[4] !== undefined && parseFloat(match[4]) < 1) return null;
+    const hex = (x) => ('0' + parseInt(x).toString(16)).slice(-2);
+    return `#${hex(match[1])}${hex(match[2])}${hex(match[3])}`;
+}
+
+// Send style change to iframe
+function applyStyle(property, value) {
+    const iframe = document.getElementById('appPreview');
+    if (iframe && iframe.contentWindow) {
+        iframe.contentWindow.postMessage({
+            type: 'APPLY_STYLE',
+            payload: { property, value }
+        }, '*');
+    }
+}
+
+// Save styles to project CSS file
+async function saveStylesToFile() {
+    if (!state.currentProject) {
+        addMessage('No project selected', 'system');
+        return;
+    }
+
+    const selectedEl = window.wysiwygState.selectedElement;
+    if (!selectedEl) {
+        addMessage('No element selected', 'system');
+        return;
+    }
+
+    // Build selector (prefer ID, then class, then tag)
+    let selector;
+    if (selectedEl.id) {
+        selector = `#${selectedEl.id}`;
+    } else if (selectedEl.className) {
+        const classes = selectedEl.className.split(' ').filter(c => c.trim());
+        selector = classes.length > 0 ? `.${classes[0]}` : selectedEl.tagName.toLowerCase();
+    } else {
+        selector = selectedEl.tagName.toLowerCase();
+    }
+
+    // Collect current property values
+    const bgColorInput = document.getElementById('propBgColor');
+    const bgTransparent = document.getElementById('propBgTransparent');
+    const textColorInput = document.getElementById('propTextColor');
+    const textTransparent = document.getElementById('propTextTransparent');
+    const bgColor = bgColorInput?.value;
+    const textColor = textColorInput?.value;
+    const fontSize = document.getElementById('propFontSize')?.value;
+    const padding = document.getElementById('propPadding')?.value;
+    const borderRadius = document.getElementById('propBorderRadius')?.value;
+
+    const properties = {};
+    if (bgTransparent?.checked) {
+        properties['background-color'] = 'transparent';
+    } else if (bgColor) {
+        properties['background-color'] = bgColor;
+    }
+    if (textTransparent?.checked) {
+        properties['color'] = 'transparent';
+    } else if (textColor) {
+        properties['color'] = textColor;
+    }
+    if (fontSize) properties['font-size'] = `${fontSize}px`;
+    if (padding) properties['padding'] = `${padding}px`;
+    if (borderRadius) properties['border-radius'] = `${borderRadius}px`;
+
+    try {
+        const response = await fetch(`/api/projects/${state.currentProject.name}/styles`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                file: 'styles.css',  // Default target file
+                selector,
+                properties
+            })
+        });
+
+        const result = await response.json();
+
+        if (result.success) {
+            addMessage(`Saved styles for ${selector} to styles.css`, 'system');
+
+            // Reload preview to show persisted changes
+            const iframe = document.getElementById('appPreview');
+            if (iframe) {
+                iframe.contentWindow.location.reload();
+            }
+        } else {
+            addMessage(`Save failed: ${result.error}`, 'system');
+        }
+    } catch (err) {
+        addMessage(`Error saving: ${err.message}`, 'system');
+    }
+}
+
+const MAX_PASTED_IMAGE_BYTES = 5 * 1024 * 1024;
+
+function insertTextAtCursor(textarea, text) {
+    const start = textarea.selectionStart || 0;
+    const end = textarea.selectionEnd || 0;
+    const value = textarea.value || '';
+    textarea.value = value.slice(0, start) + text + value.slice(end);
+    const cursor = start + text.length;
+    textarea.selectionStart = cursor;
+    textarea.selectionEnd = cursor;
+}
+
+function renderAttachmentPreview() {
+    const preview = elements.chatAttachmentPreview;
+    if (!preview) return;
+
+    if (!state.pendingImages.length) {
+        preview.classList.add('hidden');
+        preview.innerHTML = '';
+        return;
+    }
+
+    preview.classList.remove('hidden');
+    preview.innerHTML = '';
+
+    state.pendingImages.forEach((img, index) => {
+        const item = document.createElement('div');
+        item.className = 'chat-attachment';
+
+        const imageEl = document.createElement('img');
+        imageEl.src = img.dataUrl;
+        imageEl.alt = img.name || 'pasted image';
+
+        const removeBtn = document.createElement('button');
+        removeBtn.type = 'button';
+        removeBtn.textContent = '×';
+        removeBtn.addEventListener('click', () => {
+            state.pendingImages.splice(index, 1);
+            renderAttachmentPreview();
+        });
+
+        item.appendChild(imageEl);
+        item.appendChild(removeBtn);
+        preview.appendChild(item);
+    });
+}
+
+function addPastedImage(file) {
+    if (!file) return;
+    if (file.size > MAX_PASTED_IMAGE_BYTES) {
+        addMessage('Image too large (max 5MB).', 'system');
+        return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = () => {
+        state.pendingImages.push({
+            name: file.name || 'pasted-image',
+            type: file.type || 'image/png',
+            size: file.size,
+            dataUrl: reader.result
+        });
+        renderAttachmentPreview();
+    };
+    reader.readAsDataURL(file);
+}
+
+function handleChatPaste(event) {
+    if (!event.clipboardData) return;
+    const items = Array.from(event.clipboardData.items || []);
+    const imageItems = items.filter(item => item.kind === 'file' && item.type.startsWith('image/'));
+    if (imageItems.length === 0) return;
+
+    event.preventDefault();
+
+    const text = event.clipboardData.getData('text');
+    if (text && elements.chatInput) {
+        insertTextAtCursor(elements.chatInput, text);
+    }
+
+    imageItems.forEach(item => {
+        const file = item.getAsFile();
+        if (file) addPastedImage(file);
+    });
+}
+
+function sendMessage() {
+    const text = elements.chatInput.value.trim();
+    const hasImages = state.pendingImages.length > 0;
+    if (!text && !hasImages) return;
+
+    const contextFiles = getOpenFileContext();
+
+    // Check if we're starting a fresh conversation (from "+" button)
+    const isNewChat = state.pendingNewChat === true;
+
+    // If starting new chat, clear UI first
+    if (isNewChat) {
+        elements.chatMessages.innerHTML = `
+            <div class="message system">
+                <div class="message-content">
+                    <p><strong>Welcome to Vanilla Studio!</strong></p>
+                </div>
+            </div>
+        `;
+        // Hide history view if visible
+        if (!elements.historyView.classList.contains('hidden')) {
+            toggleHistoryView(false);
+        }
+    }
+
+    // Add user message (with optional images)
+    const imagesForPayload = hasImages ? [...state.pendingImages] : [];
+    const messageDiv = document.createElement('div');
+    messageDiv.className = 'message user';
+    const contentDiv = document.createElement('div');
+    contentDiv.className = 'message-content';
+
+    if (text) {
+        const p = document.createElement('p');
+        p.textContent = text;
+        contentDiv.appendChild(p);
+    }
+
+    if (hasImages) {
+        const imagesWrap = document.createElement('div');
+        imagesWrap.className = 'message-images';
+        state.pendingImages.forEach(img => {
+            const imageEl = document.createElement('img');
+            imageEl.src = img.dataUrl;
+            imageEl.alt = img.name || 'pasted image';
+            imagesWrap.appendChild(imageEl);
+        });
+        contentDiv.appendChild(imagesWrap);
+    }
+
+    messageDiv.appendChild(contentDiv);
+    elements.chatMessages.appendChild(messageDiv);
+    elements.chatMessages.scrollTop = elements.chatMessages.scrollHeight;
+    elements.chatInput.value = '';
+    state.pendingImages = [];
+    renderAttachmentPreview();
+
+    // Reset height
+    if (typeof adjustChatInputHeight === 'function') {
+        adjustChatInputHeight();
+    }
+
+    // Include newChat flag in payload - server will clear history if true
+    const payload = JSON.stringify({
+        type: 'chat',
+        message: text,
+        images: imagesForPayload,
+        project: state.currentProject?.name,
+        newChat: isNewChat,  // Tell server to start fresh
+        contextFiles
+    });
+
+    // Reset the flag
+    state.pendingNewChat = false;
+
+    // Send via WebSocket or Queue
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+        state.ws.send(payload);
+    } else {
+        debugLog('WebSocket not ready, queuing message...');
+        if (!state.messageQueue) state.messageQueue = [];
+        state.messageQueue.push(payload);
+
+        // Visual feedback
+        const lastMsg = elements.chatMessages.lastElementChild;
+        if (lastMsg) lastMsg.style.opacity = '0.7'; // Indicate pending
+
+        if (!state.ws || state.ws.readyState === WebSocket.CLOSED) {
+            connectWebSocket();
+        }
+    }
+}
+
+// ============================================================
+// HISTORY UI & NEW CHAT
+// ============================================================
+
+function toggleHistoryView(show) {
+    if (show === undefined) {
+        show = elements.historyView.classList.contains('hidden');
+    }
+
+    if (show) {
+        // Show Dashboard
+        elements.historyView.classList.remove('hidden');
+        elements.chatMessages.classList.add('hidden');
+        if (elements.newChatBtn) elements.newChatBtn.classList.add('active');
+
+        // Set flag - next message will start fresh
+        state.pendingNewChat = true;
+
+        loadHistoryList();
+        elements.chatInput.focus();
+    } else {
+        // Hide Dashboard
+        elements.historyView.classList.add('hidden');
+        elements.chatMessages.classList.remove('hidden');
+        if (elements.newChatBtn) elements.newChatBtn.classList.remove('active');
+    }
+}
+
+/**
+ * Start a fresh new conversation - sets flag for next message
+ * Called when "+" button is clicked
+ */
+function startNewChat() {
+    state.pendingNewChat = true;
+    debugLog('New chat flagged - next message will start fresh');
+}
+
+function loadHistoryList() {
+    if (state.currentProject) {
+        sendWsPayload({
+            type: 'get_history',
+            project: state.currentProject.name
+        });
+    }
+}
+
+function renderHistoryList(history) {
+    if (!history || history.length === 0) {
+        elements.historyList.innerHTML = '<div class="muted">No recent conversations.</div>';
+        return;
+    }
+
+    elements.historyList.innerHTML = history.map(item => `
+        <div class="history-item" data-id="${item.id}">
+            <div class="history-item-content">
+                <span class="history-date">${new Date(item.startedAt).toLocaleString()}</span>
+                <span class="history-meta">${item.messageCount} messages - Last active: ${new Date(item.lastActivity).toLocaleTimeString()}</span>
+            </div>
+            <button class="history-delete-btn" title="Delete" data-id="${item.id}" aria-label="Delete">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                    <use href="#icon-delete"></use>
+                </svg>
+                <span class="sr-only">Delete</span>
+            </button>
+        </div>
+    `).join('');
+
+    // Bind events
+    elements.historyList.querySelectorAll('.history-item').forEach(el => {
+        el.addEventListener('click', (e) => {
+            if (e.target.closest('.history-delete-btn')) return;
+
+            const id = el.dataset.id;
+            loadConversation(id);
+        });
+    });
+
+    elements.historyList.querySelectorAll('.history-delete-btn').forEach(btn => {
+        btn.addEventListener('click', async (e) => {
+            e.stopPropagation();
+            const id = btn.dataset.id;
+            const confirmed = await confirmModal('Delete this conversation?', 'Delete');
+            if (confirmed) {
+                deleteConversation(id);
+            }
+        });
+    });
+}
+
+function loadConversation(id) {
+    if (state.currentProject) {
+        sendWsPayload({
+            type: 'load_conversation',
+            project: state.currentProject.name,
+            id: id
+        });
+    }
+}
+
+function deleteConversation(id) {
+    if (state.currentProject && state.ws) {
+        sendWsPayload({
+            type: 'delete_conversation',
+            project: state.currentProject.name,
+            id: id
+        });
+    }
+}
+
+
+
+// ============================================================
+// WEBSOCKET
+// ============================================================
+
+// Track the current streaming message element
+let streamingMessageEl = null;
+
+function connectWebSocket() {
+    const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    state.ws = new WebSocket(`${protocol}//${location.host}/ws`);
+
+    state.ws.onopen = () => {
+        debugLog('WebSocket connected');
+        // Update status indicator
+        const statusEl = document.getElementById('aiStatus');
+        if (statusEl) statusEl.classList.add('online');
+
+        // Flush Queue
+        if (state.messageQueue && state.messageQueue.length > 0) {
+            debugLog(`Flushing ${state.messageQueue.length} queued messages`);
+            state.messageQueue.forEach(payload => state.ws.send(payload));
+            state.messageQueue = [];
+
+            // Restore opacity of pending messages
+            const pending = elements.chatMessages.querySelectorAll('.message.user');
+            pending.forEach(el => el.style.opacity = '1');
+        }
+
+        if (state.currentProject?.name) {
+            sendWsPayload({ type: 'watch_project', project: state.currentProject.name });
+        }
+    };
+
+    state.ws.onmessage = (event) => {
+        try {
+            const data = JSON.parse(event.data);
+
+            switch (data.type) {
+                case 'chat_start':
+                    if (elements.aiStatus) elements.aiStatus.classList.add('busy');
+                    showThinking('Assistant is responding...');
+                    // Create a new message element for streaming
+                    streamingMessageEl = document.createElement('div');
+                    streamingMessageEl.className = 'message assistant';
+                    streamingMessageEl.innerHTML = '<div class="message-content"><p></p></div>';
+                    streamingMessageEl._rawText = ''; // Accumulate raw text
+                    // Insert streaming message BEFORE the thinking indicator
+                    const thinkingEl = document.getElementById('inlineThinking');
+                    if (thinkingEl) {
+                        elements.chatMessages.insertBefore(streamingMessageEl, thinkingEl);
+                    } else {
+                        elements.chatMessages.appendChild(streamingMessageEl);
+                    }
+                    elements.chatMessages.scrollTop = elements.chatMessages.scrollHeight;
+                    break;
+
+                case 'chat_chunk':
+                    // Append chunk to the streaming message
+                    if (streamingMessageEl) {
+                        streamingMessageEl._rawText += data.content;
+                        // Render markdown on the fly
+                        if (typeof marked !== 'undefined') {
+                            streamingMessageEl.querySelector('.message-content').innerHTML = marked.parse(streamingMessageEl._rawText);
+                        } else {
+                            const p = streamingMessageEl.querySelector('p') || document.createElement('p');
+                            if (!streamingMessageEl.querySelector('p')) streamingMessageEl.querySelector('.message-content').appendChild(p);
+                            p.textContent = streamingMessageEl._rawText;
+                        }
+                        // Keep thinking indicator at bottom and scroll to it
+                        elements.chatMessages.scrollTop = elements.chatMessages.scrollHeight;
+                    }
+                    break;
+
+                case 'chat_end':
+                    // Finalize streaming message
+                    if (elements.aiStatus) elements.aiStatus.classList.remove('busy');
+                    if (streamingMessageEl) {
+                        const fullText = streamingMessageEl._rawText || '';
+                        const hasCommands = /```(?:studio-command|file-ops)/.test(fullText);
+
+                        if (hasCommands) {
+                            // IMPORTANT: Execute commands FIRST (before showing the text)
+                            // This ensures system messages appear BEFORE the AI's question
+
+                            // Remove the streaming message temporarily
+                            streamingMessageEl.remove();
+
+                            // Execute commands (this adds system messages to the chat)
+                            (typeof parseAndExecuteCommands === "function" ? parseAndExecuteCommands(fullText) : Promise.resolve()).then(() => {
+                                // Strip command blocks from the display text
+                                const cleanText = fullText.replace(/```(?:studio-command|file-ops)[\s\S]*?```/g, '').trim();
+
+                                // Now add the conversational text AFTER the command messages
+                                if (cleanText) {
+                                    const finalMessageEl = document.createElement('div');
+                                    finalMessageEl.className = 'message assistant';
+                                    if (typeof marked !== 'undefined') {
+                                        finalMessageEl.innerHTML = `<div class="message-content">${marked.parse(cleanText)}</div>`;
+                                    } else {
+                                        finalMessageEl.innerHTML = `<div class="message-content"><p>${cleanText}</p></div>`;
+                                    }
+                                    elements.chatMessages.appendChild(finalMessageEl);
+                                    elements.chatMessages.scrollTop = elements.chatMessages.scrollHeight;
+                                }
+                                hideThinking();
+                            });
+                        } else {
+                            // No commands, just render the text normally
+                            if (typeof marked !== 'undefined') {
+                                streamingMessageEl.querySelector('.message-content').innerHTML = marked.parse(fullText);
+                            }
+                            hideThinking();
+                        }
+                    } else {
+                        hideThinking();
+                    }
+                    streamingMessageEl = null;
+
+                    // Track token usage if provided
+                    if (data.tokenUsage) {
+                        const t = data.tokenUsage;
+                        state.sessionTokens.totalInput += t.input_tokens || 0;
+                        state.sessionTokens.totalOutput += t.output_tokens || 0;
+                        state.sessionTokens.totalCached += t.cache_read_input_tokens || 0;
+                        state.sessionTokens.totalCost += t.cost || 0;
+                        state.sessionTokens.totalSavings += t.savings || 0;
+                        state.sessionTokens.messageCount++;
+
+                        // Display token usage inline
+                        const tokenInfoEl = document.createElement('div');
+                        tokenInfoEl.className = 'token-usage';
+                        const cachePercent = t.input_tokens > 0
+                            ? Math.min(100, Math.round((t.cache_read_input_tokens / t.input_tokens) * 100))
+                            : 0;
+                        tokenInfoEl.innerHTML = `
+                            <span class="token-stat" title="Input Tokens (Sent)">In ${t.input_tokens?.toLocaleString() || 0}</span>
+                            <span class="token-stat" title="Output Tokens (Received)">Out ${t.output_tokens?.toLocaleString() || 0}</span>
+                            <span class="token-stat ${cachePercent > 0 ? 'cached' : ''}" title="Context Cached">Cache ${cachePercent}%</span>
+                            <span class="token-stat cost" title="Cost">$${t.cost?.toFixed(5) || '0.00000'}</span>
+                            ${t.savings > 0 ? `<span class="token-stat savings" title="Savings">-$${t.savings.toFixed(5)}</span>` : ''}
+                        `;
+                        elements.chatMessages.appendChild(tokenInfoEl);
+                        elements.chatMessages.scrollTop = elements.chatMessages.scrollHeight;
+
+                        // Update session total display
+                        updateSessionTokenDisplay();
+                    }
+                    break;
+
+                case 'chat_error':
+                    if (elements.aiStatus) elements.aiStatus.classList.remove('busy');
+                    hideThinking();
+                    // Show error message
+                    addMessage(data.content, 'system');
+                    streamingMessageEl = null;
+                    break;
+
+                case 'chat_response':
+                    if (elements.aiStatus) elements.aiStatus.classList.remove('busy');
+                    hideThinking();
+                    // Legacy non-streaming response
+                    addMessage(data.content, 'assistant');
+                    break;
+
+                case 'error':
+                    hideThinking();
+                    addMessage(`Error: ${data.message}`, 'system');
+                    break;
+
+                case 'history_list':
+                    renderHistoryList(data.payload);
+                    break;
+
+                case 'conversation_loaded':
+                    // Clear UI and populate with loaded messages
+                    elements.chatMessages.innerHTML = '';
+                    if (data.payload.messages) {
+                        data.payload.messages.forEach(msg => {
+                            addMessage(msg.content, msg.role);
+                        });
+                        addMessage(`Loaded conversation from ${new Date(data.payload.startedAt).toLocaleString()}`, 'system');
+                    }
+                    toggleHistoryView(false); // Switch back to chat
+                    break;
+
+                case 'history_cleared':
+                case 'new_conversation_created':
+                    // Clear UI
+                    elements.chatMessages.innerHTML = `
+                        <div class="message system">
+                            <div class="message-content">
+                                <p><strong>Chat cleared.</strong> Start fresh!</p>
+                            </div>
+                        </div>
+                    `;
+                    toggleHistoryView(false);
+                    if (data.type === 'new_conversation_created') {
+                        addMessage('Started a new conversation.', 'system');
+                    }
+                    // Refresh list if open
+                    loadHistoryList();
+                    break;
+
+                case 'conversation_deleted':
+                    if (data.success) {
+                        // Remove from UI list if visible
+                        const item = document.querySelector(`.history-item[data-id="${data.id}"]`);
+                        if (item) item.remove();
+                        if (elements.historyView && !elements.historyView.classList.contains('hidden')) {
+                            loadHistoryList();
+                        }
+                    }
+                    break;
+
+                case 'files_changed':
+                    if (data.project && state.currentProject?.name === data.project) {
+                        refreshFileTreeIfChanged();
+                        if (data.path && data.path.includes('.studio\\conversations')) {
+                            if (elements.historyView && !elements.historyView.classList.contains('hidden')) {
+                                loadHistoryList();
+                            }
+                        }
+                    }
+                    break;
+
+                case 'pong':
+                    debugLog('Pong received');
+                    break;
+            }
+        } catch (err) {
+            console.error('Failed to parse message:', err);
+        }
+    };
+
+    state.ws.onclose = () => {
+        debugLog('WebSocket disconnected');
+        // Update status indicator
+        const statusEl = document.getElementById('aiStatus');
+        if (statusEl) {
+            statusEl.classList.remove('online');
+            statusEl.classList.remove('busy');
+        }
+
+        // Reconnect after delay
+        setTimeout(connectWebSocket, 3000);
+    };
+
+    state.ws.onerror = (err) => {
+        console.error('WebSocket error:', err);
+    };
+}
+
+// ============================================================
+// UTILITIES
+// ============================================================
+
+function escapeHtml(text) {
+    const div = document.createElement('div');
+    div.textContent = text;
+    return div.innerHTML;
+}
+
+function debounce(fn, delay) {
+    let timer;
+    return (...args) => {
+        clearTimeout(timer);
+        timer = setTimeout(() => fn(...args), delay);
+    };
+}
+
+// ============================================================
+// EVENT LISTENERS
+// ============================================================
+
+elements.sendBtn.addEventListener('click', sendMessage);
+
+elements.chatInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        sendMessage();
+    }
+});
+
+elements.chatInput.addEventListener('paste', handleChatPaste);
+
+if (elements.newProjectBtn) {
+    elements.newProjectBtn.addEventListener('click', showCreateProjectModal);
+}
+
+// File search
+if (elements.fileSearchInput) {
+    const debouncedSearch = debounce((value) => performFileSearch(value), 250);
+    elements.fileSearchInput.addEventListener('input', (e) => {
+        debouncedSearch(e.target.value.trim());
+    });
+}
+
+if (elements.fileSearchClear) {
+    elements.fileSearchClear.addEventListener('click', () => {
+        if (elements.fileSearchInput) elements.fileSearchInput.value = '';
+        if (elements.fileSearchResults) {
+            elements.fileSearchResults.classList.add('hidden');
+            elements.fileSearchResults.innerHTML = '';
+        }
+    });
+}
+
+if (elements.expandAllBtn) {
+    elements.expandAllBtn.addEventListener('click', () => setAllFoldersCollapsed(false));
+}
+
+if (elements.collapseAllBtn) {
+    elements.collapseAllBtn.addEventListener('click', () => setAllFoldersCollapsed(true));
+}
+
+if (elements.newFileBtn) {
+    elements.newFileBtn.addEventListener('click', () => promptCreateFile(''));
+}
+
+if (elements.newFolderBtn) {
+    elements.newFolderBtn.addEventListener('click', () => promptCreateFolder(''));
+}
+
+if (elements.refreshFilesBtn) {
+    elements.refreshFilesBtn.addEventListener('click', async () => {
+        if (!state.currentProject) return;
+        const files = await fetchFiles(state.currentProject.name);
+        state.currentFiles = files;
+        renderFileTree(state.currentFiles);
+    });
+}
+
+if (elements.editFileBtn) {
+    elements.editFileBtn.addEventListener('click', () => {
+        const activeTab = getActiveFileTab();
+        if (activeTab?.path) {
+            state.tabViewModes[getTabId(activeTab.path)] = 'edit';
+            loadTabContent(activeTab.path);
+        }
+    });
+}
+
+if (elements.saveFileBtn) {
+    elements.saveFileBtn.addEventListener('click', saveActiveFileEdits);
+}
+
+if (elements.cancelEditBtn) {
+    elements.cancelEditBtn.addEventListener('click', () => {
+        const activeTab = getActiveFileTab();
+        setEditMode(false, { skipReload: true, preserveView: true });
+        if (activeTab?.path) {
+            loadTabContent(activeTab.path);
+        }
+    });
+}
+
+if (elements.renameFileBtn) {
+    elements.renameFileBtn.addEventListener('click', () => {
+        const activeTab = getActiveFileTab();
+        if (activeTab?.path) {
+            promptRenameEntry(activeTab.path);
+        }
+    });
+}
+
+document.addEventListener('click', (e) => {
+    if (elements.fileContextMenu && !elements.fileContextMenu.contains(e.target)) {
+        hideFileContextMenu();
+    }
+});
+
+window.addEventListener('scroll', () => hideFileContextMenu(), true);
+
+// Preview device modes
+if (elements.previewDeviceSelect) {
+    elements.previewDeviceSelect.addEventListener('change', (e) => {
+        setPreviewDevice(e.target.value);
+    });
+    setPreviewDevice(elements.previewDeviceSelect.value);
+}
+
+// Terminal panel
+if (elements.toggleTerminalBtn && elements.terminalPanel) {
+    elements.toggleTerminalBtn.addEventListener('click', () => {
+        elements.terminalPanel.classList.toggle('hidden');
+        if (!elements.terminalPanel.classList.contains('hidden')) {
+            connectTerminalWebSocket();
+        }
+    });
+}
+
+if (elements.terminalCloseBtn && elements.terminalPanel) {
+    elements.terminalCloseBtn.addEventListener('click', () => {
+        elements.terminalPanel.classList.add('hidden');
+    });
+}
+
+if (elements.terminalClearBtn) {
+    elements.terminalClearBtn.addEventListener('click', () => {
+        if (elements.terminalOutput) elements.terminalOutput.innerHTML = '';
+    });
+}
+
+if (elements.terminalRunBtn) {
+    elements.terminalRunBtn.addEventListener('click', runTerminalCommand);
+}
+
+if (elements.terminalCommand) {
+    elements.terminalCommand.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            runTerminalCommand();
+        }
+    });
+}
+
+// Auto-grow input
+function adjustChatInputHeight() {
+    const input = elements.chatInput;
+    if (!input) return;
+
+    // Reset to auto to correctly calculate scrollHeight
+    input.style.height = 'auto';
+
+    // Calculate new height (capped at 200px)
+    const maxHeight = 200;
+    const newHeight = Math.min(input.scrollHeight, maxHeight);
+
+    input.style.height = `${newHeight}px`;
+
+    // Manage scrollbar
+    input.style.overflowY = input.scrollHeight > maxHeight ? 'auto' : 'hidden';
+}
+
+elements.chatInput.addEventListener('input', adjustChatInputHeight);
+// Initial adjustment
+adjustChatInputHeight();
+
+// elements.closeFileViewer is undefined (handled by inline onclick)
+// elements.newProjectBtn is handled by inline or generic logic?
+// The newProjectBtn logic (message) is useful. Let's keep it but check element existence.
+// newProjectBtn click behavior removed (no chat injection).
+
+// ============================================================
+// RESIZER LOGIC
+// ============================================================
+
+function initResizer() {
+    // Helper to prevent iframe event stealing
+    const setIframeEvents = (pointerEvents) => {
+        const iframes = document.querySelectorAll('iframe');
+        iframes.forEach(i => i.style.pointerEvents = pointerEvents);
+    };
+
+    // 1. Vertical Resizer (Sidebar)
+    const mainResizer = document.getElementById('mainResizer');
+    const leftPane = document.querySelector('.left-pane');
+
+    if (mainResizer && leftPane) {
+        let isResizing = false;
+
+        mainResizer.addEventListener('mousedown', (e) => {
+            e.preventDefault();
+            isResizing = true;
+            mainResizer.classList.add('dragging');
+            document.body.style.cursor = 'col-resize';
+            setIframeEvents('none');
+        });
+
+        window.addEventListener('mousemove', (e) => {
+            if (!isResizing) return;
+            let newWidth = e.clientX;
+            if (newWidth < 300) newWidth = 300;
+            if (newWidth > 800) newWidth = 800;
+            leftPane.style.width = `${newWidth}px`;
+        });
+
+        window.addEventListener('mouseup', () => {
+            if (isResizing) {
+                isResizing = false;
+                mainResizer.classList.remove('dragging');
+                document.body.style.cursor = 'default';
+                setIframeEvents('auto');
+                saveUISettings();
+            }
+        });
+    }
+
+    // 2. Horizontal Resizer (Split Chat)
+    const chatResizer = document.getElementById('chatResizer');
+    const chatSection = document.getElementById('chatSection');
+
+    if (chatResizer && chatSection && leftPane) {
+        let isResizingChat = false;
+
+        chatResizer.addEventListener('mousedown', (e) => {
+            e.preventDefault();
+            isResizingChat = true;
+            chatResizer.classList.add('dragging');
+            document.body.style.cursor = 'row-resize';
+            setIframeEvents('none');
+        });
+
+        window.addEventListener('mousemove', (e) => {
+            if (!isResizingChat) return;
+            const paneRect = leftPane.getBoundingClientRect();
+            const newHeight = paneRect.bottom - e.clientY;
+            if (newHeight < 150) return;
+            if (newHeight > paneRect.height - 100) return;
+            chatSection.style.height = `${newHeight}px`;
+        });
+
+        window.addEventListener('mouseup', () => {
+            if (isResizingChat) {
+                isResizingChat = false;
+                chatResizer.classList.remove('dragging');
+                document.body.style.cursor = 'default';
+                setIframeEvents('auto');
+                saveUISettings();
+            }
+        });
+    }
+
+    // 3. Expanded Chat Resizers
+    const chatResizeTop = document.getElementById('chatResizeTop');
+    const chatResizeRight = document.getElementById('chatResizeRight');
+
+    if (chatSection && chatResizeTop && chatResizeRight) {
+        let isResizingTop = false;
+        let isResizingRight = false;
+
+        const startResize = (e, direction) => {
+            e.preventDefault();
+            if (direction === 'n') {
+                isResizingTop = true;
+                chatResizeTop.classList.add('dragging');
+                document.body.style.cursor = 'n-resize';
+            }
+            if (direction === 'e') {
+                isResizingRight = true;
+                chatResizeRight.classList.add('dragging');
+                document.body.style.cursor = 'e-resize';
+            }
+            setIframeEvents('none');
+        };
+
+        chatResizeTop.addEventListener('mousedown', (e) => startResize(e, 'n'));
+        chatResizeRight.addEventListener('mousedown', (e) => startResize(e, 'e'));
+
+        window.addEventListener('mousemove', (e) => {
+            if (isResizingTop) {
+                const newHeight = window.innerHeight - e.clientY - 10;
+                if (newHeight > 200 && newHeight < window.innerHeight - 20) {
+                    chatSection.style.height = `${newHeight}px`;
+                }
+            }
+            if (isResizingRight) {
+                const newWidth = e.clientX - 10;
+                if (newWidth > 300 && newWidth < window.innerWidth - 20) {
+                    chatSection.style.width = `${newWidth}px`;
+                }
+            }
+        });
+
+        window.addEventListener('mouseup', () => {
+            if (isResizingTop || isResizingRight) {
+                const wasActive = isResizingTop || isResizingRight;
+                isResizingTop = false; isResizingRight = false;
+                chatResizeTop.classList.remove('dragging');
+                chatResizeRight.classList.remove('dragging');
+                document.body.style.cursor = 'default';
+                setIframeEvents('auto');
+                if (wasActive) saveUISettings();
+            }
+        });
+    }
+}
+
+// ============================================================
+// INITIALIZATION
+// ============================================================
+
+async function init() {
+    debugLog('Vanilla Studio WebUI initializing...');
+
+    // Init Resizer
+    initResizer();
+
+    // Load UI Settings
+    loadUISettings();
+
+    // Fetch config
+    state.config = await fetchConfig();
+    debugLog('Config:', state.config);
+
+    // Fetch personality
+    state.personality = await fetchPersonality();
+    if (state.personality) {
+        applyPersonalityConfig(state.personality);
+    }
+
+    // Fetch projects
+    state.projects = await fetchProjects();
+    renderProjects(state.projects);
+
+    // Connect WebSocket
+    connectWebSocket();
+    startAutoRefresh();
+
+    // Bind Design Toggle
+    const toggleDesignBtn = document.getElementById('toggleDesignBtn');
+    if (toggleDesignBtn) {
+        toggleDesignBtn.addEventListener('click', window.toggleDesignMode);
+    }
+
+    // Bind New Chat / History Button
+    if (elements.newChatBtn) {
+        elements.newChatBtn.addEventListener('click', () => toggleHistoryView());
+    }
+
+    if (elements.closeHistoryBtn) {
+        elements.closeHistoryBtn.addEventListener('click', () => toggleHistoryView(false));
+    }
+
+    const clearChatBtn = document.getElementById('clearChatBtn');
+    if (clearChatBtn) {
+        clearChatBtn.addEventListener('click', () => {
+            // Decommissioned in UI, keeping logic just in case or removing if desired.
+            // User requested removal, so this block is now effectively dead code unless button re-added.
+        });
+    }
+
+    // Bind Property Panel Controls
+    const closePropPanel = document.getElementById('closePropPanel');
+    if (closePropPanel) {
+        closePropPanel.addEventListener('click', () => {
+            document.getElementById('propertyPanel').classList.add('hidden');
+        });
+    }
+
+    const propBgColor = document.getElementById('propBgColor');
+    const propBgTransparent = document.getElementById('propBgTransparent');
+    const propTextColor = document.getElementById('propTextColor');
+    const propTextTransparent = document.getElementById('propTextTransparent');
+    if (propBgColor) {
+        propBgColor.addEventListener('input', (e) => {
+            if (propBgTransparent) {
+                propBgTransparent.checked = false;
+                propBgColor.disabled = false;
+            }
+            applyStyle('backgroundColor', e.target.value);
+        });
+    }
+    if (propBgTransparent) {
+        propBgTransparent.addEventListener('change', (e) => {
+            if (propBgColor) {
+                propBgColor.disabled = e.target.checked;
+            }
+            applyStyle('backgroundColor', e.target.checked ? 'transparent' : propBgColor?.value);
+        });
+    }
+    if (propTextColor) {
+        propTextColor.addEventListener('input', (e) => {
+            if (propTextTransparent) {
+                propTextTransparent.checked = false;
+                propTextColor.disabled = false;
+            }
+            applyStyle('color', e.target.value);
+        });
+    }
+    if (propTextTransparent) {
+        propTextTransparent.addEventListener('change', (e) => {
+            if (propTextColor) {
+                propTextColor.disabled = e.target.checked;
+            }
+            applyStyle('color', e.target.checked ? 'transparent' : propTextColor?.value);
+        });
+    }
+
+    const propFontSize = document.getElementById('propFontSize');
+    const propFontSizeValue = document.getElementById('propFontSizeValue');
+    if (propFontSize) {
+        propFontSize.addEventListener('input', (e) => {
+            const value = e.target.value + 'px';
+            if (propFontSizeValue) propFontSizeValue.textContent = value;
+            applyStyle('fontSize', value);
+        });
+    }
+
+    const propPadding = document.getElementById('propPadding');
+    if (propPadding) {
+        propPadding.addEventListener('input', (e) => {
+            applyStyle('padding', e.target.value + 'px');
+        });
+    }
+
+    const propBorderRadius = document.getElementById('propBorderRadius');
+    if (propBorderRadius) {
+        propBorderRadius.addEventListener('input', (e) => {
+            applyStyle('borderRadius', e.target.value + 'px');
+        });
+    }
+
+    // Save to File Button
+    const propSaveBtn = document.getElementById('propSaveBtn');
+    if (propSaveBtn) {
+        propSaveBtn.addEventListener('click', saveStylesToFile);
+    }
+
+    const propApplyTextBtn = document.getElementById('propApplyTextBtn');
+    if (propApplyTextBtn) {
+        propApplyTextBtn.addEventListener('click', () => {
+            const textEl = document.getElementById('propTextContent');
+            const textValue = textEl?.value ?? '';
+            const iframe = document.getElementById('appPreview');
+            if (iframe?.contentWindow) {
+                iframe.contentWindow.postMessage({ type: 'SET_TEXT', payload: textValue }, '*');
+            }
+        });
+    }
+
+    const propUndoBtn = document.getElementById('propUndoBtn');
+    if (propUndoBtn) {
+        propUndoBtn.addEventListener('click', () => {
+            const iframe = document.getElementById('appPreview');
+            if (iframe?.contentWindow) {
+                iframe.contentWindow.postMessage({ type: 'UNDO' }, '*');
+            }
+        });
+    }
+
+    const propRedoBtn = document.getElementById('propRedoBtn');
+    if (propRedoBtn) {
+        propRedoBtn.addEventListener('click', () => {
+            const iframe = document.getElementById('appPreview');
+            if (iframe?.contentWindow) {
+                iframe.contentWindow.postMessage({ type: 'REDO' }, '*');
+            }
+        });
+    }
+
+    const propDeleteBtn = document.getElementById('propDeleteBtn');
+    if (propDeleteBtn) {
+        propDeleteBtn.addEventListener('click', async () => {
+            const confirmed = await confirmModal('Delete selected element?', 'Delete');
+            if (!confirmed) return;
+            const iframe = document.getElementById('appPreview');
+            if (iframe?.contentWindow) {
+                iframe.contentWindow.postMessage({ type: 'DELETE_ELEMENT' }, '*');
+            }
+        });
+    }
+
+    const propCancelBtn = document.getElementById('propCancelBtn');
+    if (propCancelBtn) {
+        propCancelBtn.addEventListener('click', () => {
+            const panel = document.getElementById('propertyPanel');
+            if (panel) panel.classList.add('hidden');
+            const iframe = document.getElementById('appPreview');
+            if (iframe?.contentWindow) {
+                iframe.contentWindow.postMessage({ type: 'CLEAR_SELECTION' }, '*');
+            }
+        });
+    }
+
+    const propPanelHeader = document.querySelector('.property-panel-header');
+    const propPanelResizer = document.getElementById('propPanelResizer');
+    const propPanelResizerLeft = document.getElementById('propPanelResizerLeft');
+    const propPanel = document.getElementById('propertyPanel');
+    const previewFrame = document.getElementById('appPreview');
+    if (propPanelHeader && propPanel) {
+        let pointerId = null;
+        let dragOffsetX = 0;
+        let dragOffsetY = 0;
+        let parentRect = null;
+        const getBoundsRect = () => {
+            const isFixed = window.getComputedStyle(propPanel).position === 'fixed';
+            if (isFixed) {
+                return { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
+            }
+            const parent = propPanel.offsetParent || document.body;
+            const rect = parent.getBoundingClientRect();
+            return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
+        };
+
+        propPanelHeader.addEventListener('pointerdown', (e) => {
+            if (e.target.closest('button')) return;
+            pointerId = e.pointerId;
+            propPanelHeader.setPointerCapture(pointerId);
+            const rect = propPanel.getBoundingClientRect();
+            parentRect = getBoundsRect();
+            dragOffsetX = e.clientX - rect.left;
+            dragOffsetY = e.clientY - rect.top;
+            propPanel.style.right = 'auto';
+            propPanel.style.bottom = 'auto';
+            propPanel.style.left = `${rect.left - parentRect.left}px`;
+            propPanel.style.top = `${rect.top - parentRect.top}px`;
+            document.body.style.cursor = 'move';
+            if (previewFrame) previewFrame.style.pointerEvents = 'none';
+        });
+
+        propPanelHeader.addEventListener('pointermove', (e) => {
+            if (pointerId !== e.pointerId) return;
+            if (!parentRect) return;
+            const panelRect = propPanel.getBoundingClientRect();
+            const panelWidth = panelRect.width;
+            const panelHeight = panelRect.height;
+            const minLeft = 10;
+            const minTop = 10;
+            const maxLeft = Math.max(minLeft, parentRect.width - panelWidth - 10);
+            const maxTop = Math.max(minTop, parentRect.height - panelHeight - 10);
+            const left = Math.max(minLeft, Math.min(e.clientX - parentRect.left - dragOffsetX, maxLeft));
+            const top = Math.max(minTop, Math.min(e.clientY - parentRect.top - dragOffsetY, maxTop));
+            propPanel.style.left = `${left}px`;
+            propPanel.style.top = `${top}px`;
+        });
+
+        const stopDrag = (e) => {
+            if (pointerId !== e.pointerId) return;
+            propPanelHeader.releasePointerCapture(pointerId);
+            pointerId = null;
+            parentRect = null;
+            document.body.style.cursor = 'default';
+            if (previewFrame) previewFrame.style.pointerEvents = '';
+        };
+
+        propPanelHeader.addEventListener('pointerup', stopDrag);
+        propPanelHeader.addEventListener('pointercancel', stopDrag);
+    }
+
+    if (propPanelResizer && propPanel) {
+        let resizePointerId = null;
+        let startX = 0;
+        let startY = 0;
+        let startWidth = 0;
+        let startHeight = 0;
+        let resizeParentRect = null;
+        let resizeLeft = 0;
+        let resizeTop = 0;
+        let resizeStartLeft = 0;
+        let resizeFromLeft = false;
+        const getBoundsRect = () => {
+            const isFixed = window.getComputedStyle(propPanel).position === 'fixed';
+            if (isFixed) {
+                return { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
+            }
+            const parent = propPanel.offsetParent || document.body;
+            const rect = parent.getBoundingClientRect();
+            return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
+        };
+
+        const startResize = (e, fromLeft) => {
+            e.preventDefault();
+            resizePointerId = e.pointerId;
+            (fromLeft ? propPanelResizerLeft : propPanelResizer).setPointerCapture(resizePointerId);
+            const rect = propPanel.getBoundingClientRect();
+            resizeParentRect = getBoundsRect();
+            resizeLeft = rect.left - resizeParentRect.left;
+            resizeTop = rect.top - resizeParentRect.top;
+            resizeStartLeft = resizeLeft;
+            resizeFromLeft = fromLeft;
+            startX = e.clientX;
+            startY = e.clientY;
+            startWidth = rect.width;
+            startHeight = rect.height;
+            propPanel.style.right = 'auto';
+            propPanel.style.bottom = 'auto';
+            propPanel.style.left = `${resizeLeft}px`;
+            propPanel.style.top = `${resizeTop}px`;
+            document.body.style.cursor = 'se-resize';
+            if (previewFrame) previewFrame.style.pointerEvents = 'none';
+        };
+
+        propPanelResizer.addEventListener('pointerdown', (e) => startResize(e, false));
+        if (propPanelResizerLeft) {
+            propPanelResizerLeft.addEventListener('pointerdown', (e) => startResize(e, true));
+        }
+
+        const handleResize = (e) => {
+            if (resizePointerId !== e.pointerId) return;
+            const minWidth = 240;
+            const minHeight = 240;
+            let width = startWidth + (e.clientX - startX);
+            let height = startHeight + (e.clientY - startY);
+            if (resizeParentRect) {
+                const pointerX = e.clientX - resizeParentRect.left;
+                const pointerY = e.clientY - resizeParentRect.top;
+                width = resizeFromLeft ? (resizeStartLeft + startWidth - pointerX) : (pointerX - resizeLeft);
+                height = pointerY - resizeTop;
+                if (resizeFromLeft) {
+                    const nextLeft = pointerX;
+                    const minLeft = 10;
+                    const maxLeft = resizeStartLeft + startWidth - minWidth;
+                    const clampedLeft = Math.max(minLeft, Math.min(nextLeft, maxLeft));
+                    width = resizeStartLeft + startWidth - clampedLeft;
+                    propPanel.style.left = `${clampedLeft}px`;
+                }
+                width = Math.min(width, resizeParentRect.width - resizeLeft - 10);
+                height = Math.min(height, resizeParentRect.height - resizeTop - 10);
+            }
+            width = Math.max(minWidth, width);
+            height = Math.max(minHeight, height);
+            propPanel.style.width = `${width}px`;
+            propPanel.style.height = `${height}px`;
+        };
+
+        propPanelResizer.addEventListener('pointermove', handleResize);
+        if (propPanelResizerLeft) {
+            propPanelResizerLeft.addEventListener('pointermove', handleResize);
+        }
+
+        const stopResize = (e) => {
+            if (resizePointerId !== e.pointerId) return;
+            if (propPanelResizer.hasPointerCapture(resizePointerId)) {
+                propPanelResizer.releasePointerCapture(resizePointerId);
+            }
+            if (propPanelResizerLeft?.hasPointerCapture(resizePointerId)) {
+                propPanelResizerLeft.releasePointerCapture(resizePointerId);
+            }
+            resizePointerId = null;
+            resizeParentRect = null;
+            resizeFromLeft = false;
+            document.body.style.cursor = 'default';
+            if (previewFrame) previewFrame.style.pointerEvents = '';
+        };
+
+        propPanelResizer.addEventListener('pointerup', stopResize);
+        propPanelResizer.addEventListener('pointercancel', stopResize);
+        if (propPanelResizerLeft) {
+            propPanelResizerLeft.addEventListener('pointerup', stopResize);
+            propPanelResizerLeft.addEventListener('pointercancel', stopResize);
+        }
+    }
+
+    // Bind Chat Expand
+    const expandChatBtn = document.getElementById('expandChatBtn');
+    if (expandChatBtn) {
+        const chatSection = document.getElementById('chatSection');
+        setExpandButtonState(!!chatSection?.classList.contains('expanded'));
+        expandChatBtn.addEventListener('click', () => {
+            const chatSection = document.getElementById('chatSection');
+            if (chatSection) {
+                chatSection.classList.toggle('expanded');
+                const isExpanded = chatSection.classList.contains('expanded');
+
+                // Apply Dims
+                if (isExpanded) {
+                    if (state.ui.expandedWidth) chatSection.style.width = state.ui.expandedWidth;
+                    if (state.ui.expandedHeight) chatSection.style.height = state.ui.expandedHeight;
+                } else {
+                    // Revert
+                    chatSection.style.width = '';
+                    chatSection.style.height = state.ui.chatHeight || '';
+                }
+
+                // Update icon/label
+                setExpandButtonState(isExpanded);
+
+                // Save State
+                state.ui.wasExpanded = isExpanded;
+                saveUISettings();
+            }
+        });
+    }
+
+    // Smart Features: Auto-Collapse (Click Outside)
+    document.addEventListener('click', (e) => {
+        const chatSection = document.getElementById('chatSection');
+        const expandBtn = document.getElementById('expandChatBtn');
+
+        if (chatSection && chatSection.classList.contains('expanded')) {
+            // If click is outside chat AND outside button
+            if (!chatSection.contains(e.target) && (!expandBtn || !expandBtn.contains(e.target))) {
+                chatSection.classList.remove('expanded');
+
+                // Revert Dims
+                chatSection.style.width = '';
+                chatSection.style.height = state.ui.chatHeight || '';
+
+                setExpandButtonState(false);
+            }
+        }
+    });
+
+    // Smart Features: Auto-Collapse (Iframe Click)
+    // When clicking iframe (cross-origin), window blurs and activeElement becomes iframe
+    window.addEventListener('blur', () => {
+        setTimeout(() => { // Small timeout to ensure activeElement is set
+            const active = document.activeElement;
+            const appPreview = document.getElementById('appPreview');
+
+            if (active && active === appPreview) {
+                const chatSection = document.getElementById('chatSection');
+                const expandBtn = document.getElementById('expandChatBtn');
+
+                if (chatSection && chatSection.classList.contains('expanded')) {
+                    chatSection.classList.remove('expanded');
+
+                    // Revert Dims
+                    chatSection.style.width = '';
+                    chatSection.style.height = state.ui.chatHeight || '';
+
+                    setExpandButtonState(false);
+                }
+            }
+        }, 0);
+    });
+
+    // Smart Features: Auto-Expand on focus
+    const chatInput = document.getElementById('chatInput');
+    if (chatInput) {
+        chatInput.addEventListener('focus', () => {
+            const chatSection = document.getElementById('chatSection');
+            const expandBtn = document.getElementById('expandChatBtn');
+
+            // Only expand if user previously wanted it expanded
+            if (state.ui.wasExpanded && chatSection && !chatSection.classList.contains('expanded')) {
+                chatSection.classList.add('expanded');
+
+                // Apply Dims
+                if (state.ui.expandedWidth) chatSection.style.width = state.ui.expandedWidth;
+                if (state.ui.expandedHeight) chatSection.style.height = state.ui.expandedHeight;
+
+                setExpandButtonState(true);
+            }
+        });
+    }
+
+    // Auto-select first project if exists
+    if (state.projects.length > 0) {
+        const savedProject = localStorage.getItem('vanilla_last_project');
+        const availableNames = state.projects.map(p => (typeof p === 'string' ? p : p?.name)).filter(Boolean);
+        const projectToSelect = savedProject && availableNames.includes(savedProject)
+            ? savedProject
+            : availableNames[0];
+        if (projectToSelect) selectProject(projectToSelect);
+    }
+
+    // Save Chat Button
+    const saveChatBtn = document.getElementById('saveChatBtn');
+    if (saveChatBtn) {
+        saveChatBtn.addEventListener('click', async () => {
+            const messages = Array.from(document.querySelectorAll('#chatMessages .message')).map(msg => {
+                const role = msg.classList.contains('user') ? 'User' : 'Assistant';
+                const text = msg.querySelector('.message-content').innerText;
+                return `**${role}**: ${text}\n\n---\n\n`;
+            }).join('');
+
+            try {
+                const res = await fetch('/api/debug/save_chat', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ content: messages })
+                });
+                const data = await res.json();
+                if (data.success) {
+                    addMessage(`Chat saved to: ${data.path}`, 'system');
+                } else {
+                    await confirmModal(`Error saving chat: ${data.error}`, 'OK');
+                }
+            } catch (e) {
+                console.error(e);
+                await confirmModal('Failed to save chat', 'OK');
+            }
+        });
+    }
+
+    // New Chat Button - Opens history view and prepares for fresh conversation
+    const newChatBtn = document.getElementById('newChatBtn');
+    const historyViewEl = document.getElementById('historyView');
+    const closeHistoryBtn = document.getElementById('closeHistoryBtn');
+
+    if (newChatBtn && historyViewEl) {
+        newChatBtn.addEventListener('click', () => {
+            // Show history view
+            historyViewEl.classList.remove('hidden');
+            elements.chatMessages.classList.add('hidden');
+
+            // Set flag for fresh conversation
+            state.pendingNewChat = true;
+
+            // Load history list
+            loadHistoryList();
+        });
+    }
+
+    if (closeHistoryBtn && historyViewEl) {
+        closeHistoryBtn.addEventListener('click', () => {
+            historyViewEl.classList.add('hidden');
+            elements.chatMessages.classList.remove('hidden');
+            state.pendingNewChat = false;
+        });
+    }
+
+    // Smart Features: Click to Focus
+    // Click anywhere in chat to focus input (unless selecting text or clicking interactive elements)
+    const chatSection = document.getElementById('chatSection');
+    if (chatSection && chatInput) {
+        chatSection.addEventListener('click', (e) => {
+            // Ignore if selecting text
+            if (window.getSelection().toString().length > 0) return;
+
+            // Ignore interactive elements
+            if (e.target.closest('a, button, input, textarea, .chat-resize-handle')) return;
+
+            chatInput.focus();
+        });
+    }
+
+    // ============================================================
+    // SCROLLBAR VISIBILITY (JS-based hover detection)
+    // ============================================================
+    // CSS can't reliably style scrollbar pseudo-elements based on parent hover
+    // So we use JS to add/remove a .scrollbar-visible class
+    const scrollableContainers = document.querySelectorAll(
+        '#chatMessages, .file-tree, .left-pane, .right-pane, .code-view, .history-list, #markdownContent, .pane-section, .tab-content, .file-search-results, #terminalOutput'
+    );
+
+    scrollableContainers.forEach(container => {
+        if (!container) return;
+
+        container.addEventListener('mouseenter', () => {
+            container.classList.add('scrollbar-visible');
+        });
+
+        container.addEventListener('mouseleave', () => {
+            container.classList.remove('scrollbar-visible');
+        });
+
+        // Fix: Also remove on blur to handle the "stuck" scrollbar issue
+        container.addEventListener('blur', () => {
+            container.classList.remove('scrollbar-visible');
+        }, true);
+    });
+
+
+    // 4. Load Saved Settings (Apply localStorage -> Server)
+    await loadSavedSettings();
+
+    // 5. Sync Header with Server State (get names)
+    try {
+        const aiRes = await fetch('/api/ai/settings');
+        const aiSettings = await aiRes.json();
+
+        if (aiSettings.provider) {
+            // Fetch models to get the names for the header
+            const mRes = await fetch(`/api/ai/models?provider=${aiSettings.provider}`);
+            const mData = await mRes.json();
+            state.availableModels = mData.models || [];
+        }
+
+        // Now update header (will use state.availableModels to find name)
+        updateAiHeader(aiSettings.model);
+
+    } catch (e) {
+        console.warn('Failed to sync AI header:', e);
+    }
+
+    // 6. Initialize file tabs
+    renderFileTabs();
+
+    debugLog('Vanilla Studio WebUI initialized');
+}
+
+// ============================================================
+// SETTINGS MODAL
+// ============================================================
+
+function updateAiHeader(modelId) {
+    const header = document.getElementById('aiModelHeader');
+    if (!header) return;
+
+    if (!modelId) {
+        header.textContent = ''; // Fallback to nothing if no model
+        return;
+    }
+
+    // Try to find name in state
+    let displayName = modelId;
+    if (state.availableModels && state.availableModels.length > 0) {
+        const m = state.availableModels.find(x => x.id === modelId);
+        if (m && m.name) displayName = m.name;
+    }
+
+    header.textContent = displayName;
+    header.title = modelId; // Tooltip shows exact model ID
+}
+
+// Load saved settings from localStorage on page load
+async function loadSavedSettings() {
+    const savedProvider = localStorage.getItem('vanilla_provider');
+    const savedModel = localStorage.getItem('vanilla_model');
+    const savedAnthropicKey = await readStoredKey('vanilla_key_anthropic');
+    const savedOpenaiKey = await readStoredKey('vanilla_key_openai');
+    const savedGoogleKey = await readStoredKey('vanilla_key_google');
+
+    if (savedProvider || savedAnthropicKey || savedOpenaiKey || savedGoogleKey) {
+        debugLog('Loading saved AI settings from localStorage...');
+
+        const inferredProvider = savedProvider
+            || (savedAnthropicKey ? 'anthropic' : null)
+            || (savedOpenaiKey ? 'openai' : null)
+            || (savedGoogleKey ? 'google' : null)
+            || 'ollama';
+
+        const apiKeys = {};
+        if (savedAnthropicKey) apiKeys.anthropic = savedAnthropicKey;
+        if (savedOpenaiKey) apiKeys.openai = savedOpenaiKey;
+        if (savedGoogleKey) apiKeys.google = savedGoogleKey;
+
+        try {
+            await fetch('/api/ai/settings', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    provider: inferredProvider,
+                    model: savedModel || '',
+                    apiKeys
+                })
+            });
+            debugLog('Saved settings applied to server');
+        } catch (err) {
+            console.error('Failed to apply saved settings:', err);
+        }
+    }
+}
+
+
+
+async function openSettingsModal() {
+    const modal = document.getElementById('settingsModal');
+    modal.classList.remove('hidden');
+
+    // Load current settings
+    try {
+        const res = await fetch('/api/ai/settings');
+        const settings = await res.json();
+
+        // Check for saved provider/model in localStorage first
+        const savedProvider = localStorage.getItem('vanilla_provider') || settings.provider || 'ollama';
+        document.getElementById('providerSelect').value = savedProvider;
+        updateSettingsVisibility(savedProvider);
+
+        // Load models for current provider
+        await loadModelsForProvider(savedProvider);
+        const savedModel = localStorage.getItem('vanilla_model') || settings.model || '';
+        document.getElementById('modelSelect').value = savedModel;
+
+        // Load saved keys from localStorage
+        const savedAnthropicKey = await readStoredKey('vanilla_key_anthropic');
+        const savedOpenaiKey = await readStoredKey('vanilla_key_openai');
+        const savedGoogleKey = await readStoredKey('vanilla_key_google');
+        const fileOpsEnabled = localStorage.getItem('vanilla_file_ops_enabled') === 'true';
+        if (elements.enableFileOps) {
+            elements.enableFileOps.checked = fileOpsEnabled;
+        }
+
+        // Populate fields with saved keys (or show placeholder for server-side keys)
+        if (savedAnthropicKey) {
+            document.getElementById('anthropicKey').value = savedAnthropicKey;
+        } else if (settings.apiKeys?.anthropic) {
+            document.getElementById('anthropicKey').placeholder = settings.apiKeys.anthropic;
+        }
+        if (savedOpenaiKey) {
+            document.getElementById('openaiKey').value = savedOpenaiKey;
+        } else if (settings.apiKeys?.openai) {
+            document.getElementById('openaiKey').placeholder = settings.apiKeys.openai;
+        }
+        if (savedGoogleKey) {
+            document.getElementById('googleKey').value = savedGoogleKey;
+        } else if (settings.apiKeys?.google) {
+            document.getElementById('googleKey').placeholder = settings.apiKeys.google;
+        }
+    } catch (err) {
+        console.error('Failed to load settings:', err);
+    }
+}
+
+function closeSettingsModal() {
+    document.getElementById('settingsModal').classList.add('hidden');
+}
+
+function updateSettingsVisibility(provider) {
+    const modelGroup = document.querySelector('.settings-model-group');
+    if (modelGroup) {
+        modelGroup.classList.toggle('hidden', !provider);
+    }
+    const divider = document.getElementById('apiKeysDivider');
+    if (divider) {
+        divider.classList.toggle('hidden', !provider || provider === 'ollama');
+    }
+    const groups = document.querySelectorAll('.api-key-group');
+    groups.forEach(group => {
+        const matches = group.dataset.provider === provider;
+        group.classList.toggle('hidden', provider === 'ollama' || !matches);
+    });
+}
+
+async function loadModelsForProvider(provider) {
+    const modelSelect = document.getElementById('modelSelect');
+    if (!provider || !modelSelect) return;
+    modelSelect.innerHTML = '<option value="">Loading...</option>';
+
+    try {
+        const res = await fetch(`/api/ai/models?provider=${provider}`);
+        const data = await res.json();
+
+        state.availableModels = data.models || []; // Cache for header lookup
+
+        modelSelect.innerHTML = data.models.map(m =>
+            `<option value="${m.id}">${m.name || m.id}</option>`
+        ).join('');
+
+        if (data.models.length === 0) {
+            modelSelect.innerHTML = '<option value="">No models found</option>';
+        }
+    } catch (err) {
+        modelSelect.innerHTML = '<option value="">Error loading models</option>';
+    }
+}
+
+async function saveSettings() {
+    const provider = document.getElementById('providerSelect').value;
+    const model = document.getElementById('modelSelect').value;
+    const anthropicKey = document.getElementById('anthropicKey').value;
+    const openaiKey = document.getElementById('openaiKey').value;
+    const googleKey = document.getElementById('googleKey').value;
+    const rememberKeys = document.getElementById('rememberKeys')?.checked;
+    const fileOpsEnabled = document.getElementById('enableFileOps')?.checked;
+
+    const apiKeys = {};
+    if (anthropicKey) apiKeys.anthropic = anthropicKey;
+    if (openaiKey) apiKeys.openai = openaiKey;
+    if (googleKey) apiKeys.google = googleKey;
+
+    // Save to localStorage if "Remember" is checked
+    if (rememberKeys) {
+        const existingAnthropicKey = await readStoredKey('vanilla_key_anthropic');
+        const existingOpenaiKey = await readStoredKey('vanilla_key_openai');
+        const existingGoogleKey = await readStoredKey('vanilla_key_google');
+        const keysToSave = {
+            anthropic: anthropicKey || existingAnthropicKey || '',
+            openai: openaiKey || existingOpenaiKey || '',
+            google: googleKey || existingGoogleKey || ''
+        };
+        if (keysToSave.anthropic) {
+            localStorage.setItem('vanilla_key_anthropic', await encryptValue(keysToSave.anthropic));
+        }
+        if (keysToSave.openai) {
+            localStorage.setItem('vanilla_key_openai', await encryptValue(keysToSave.openai));
+        }
+        if (keysToSave.google) {
+            localStorage.setItem('vanilla_key_google', await encryptValue(keysToSave.google));
+        }
+        localStorage.setItem('vanilla_provider', provider);
+        localStorage.setItem('vanilla_model', model);
+    } else {
+        // Clear saved keys if "Remember" is unchecked
+        localStorage.removeItem('vanilla_key_anthropic');
+        localStorage.removeItem('vanilla_key_openai');
+        localStorage.removeItem('vanilla_key_google');
+    }
+    if (typeof fileOpsEnabled === 'boolean') {
+        localStorage.setItem('vanilla_file_ops_enabled', fileOpsEnabled ? 'true' : 'false');
+    }
+
+    try {
+        const res = await fetch('/api/ai/settings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ provider, model, apiKeys })
+        });
+
+        const result = await res.json();
+        if (result.success) {
+            addMessage(`Settings saved. Using ${provider} / ${model}`, 'system');
+            updateAiHeader(model);
+            closeSettingsModal();
+        } else {
+            addMessage(`Failed to save settings: ${result.error}`, 'system');
+        }
+    } catch (err) {
+        addMessage(`Error saving settings: ${err.message}`, 'system');
+    }
+}
+
+async function testApiKey(provider, apiKey) {
+    try {
+        const res = await fetch('/api/ai/test', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ provider, apiKey })
+        });
+
+        const result = await res.json();
+        if (result.success) {
+            await confirmModal(`${provider} API key is valid!`, 'OK');
+        } else {
+            await confirmModal(`Invalid API key: ${result.error}`, 'OK');
+        }
+    } catch (err) {
+        await confirmModal(`Test failed: ${err.message}`, 'OK');
+    }
+}
+
+// Settings event listeners
+document.getElementById('settingsBtn')?.addEventListener('click', openSettingsModal);
+document.getElementById('closeSettingsBtn')?.addEventListener('click', closeSettingsModal);
+document.getElementById('cancelSettingsBtn')?.addEventListener('click', closeSettingsModal);
+document.getElementById('saveSettingsBtn')?.addEventListener('click', saveSettings);
+
+document.getElementById('providerSelect')?.addEventListener('change', (e) => {
+    loadModelsForProvider(e.target.value);
+    updateSettingsVisibility(e.target.value);
+});
+
+// Test buttons
+document.querySelectorAll('[data-test]').forEach(btn => {
+    btn.addEventListener('click', () => {
+        const provider = btn.dataset.test;
+        const keyInput = document.getElementById(`${provider}Key`);
+        if (keyInput && keyInput.value) {
+            testApiKey(provider, keyInput.value);
+        } else {
+            confirmModal('Please enter an API key first', 'OK');
+        }
+    });
+});
+
+// Close modal on overlay click
+document.getElementById('settingsModal')?.addEventListener('click', (e) => {
+    if (e.target.id === 'settingsModal') closeSettingsModal();
+});
+
+// ============================================================
+// COMMAND PALETTE SYSTEM
+// ============================================================
+
+const commandPaletteCommands = [
+    { id: 'open-settings', title: 'Open Settings', description: 'Configure AI providers and API keys', shortcut: 'Ctrl+,', icon: 'settings', action: () => openSettingsModal() },
+    { id: 'new-project', title: 'New Project', description: 'Create a new project', shortcut: '', icon: 'folder', action: () => elements.newProjectBtn?.click() },
+    { id: 'toggle-design', title: 'Toggle Design Mode', description: 'Enable/disable WYSIWYG design mode', shortcut: '', icon: 'design', action: () => window.toggleDesignMode() },
+    { id: 'new-chat', title: 'New Chat', description: 'Start a new conversation', shortcut: '', icon: 'send', action: () => elements.newChatBtn?.click() },
+    { id: 'expand-chat', title: 'Toggle Chat Expand', description: 'Expand or collapse chat panel', shortcut: '', icon: 'expand', action: () => document.getElementById('expandChatBtn')?.click() },
+    { id: 'switch-preview', title: 'Show Preview', description: 'Switch to live preview tab', shortcut: '', icon: 'open', action: () => switchToTab('preview') },
+    { id: 'refresh-preview', title: 'Refresh Preview', description: 'Reload the preview iframe', shortcut: '', icon: 'refresh', action: () => document.getElementById('appPreview')?.contentWindow?.location.reload() },
+    { id: 'close-tab', title: 'Close Current Tab', description: 'Close the active file tab', shortcut: 'Ctrl+W', icon: 'close', action: () => { if (state.activeTabId !== 'preview') closeTab(state.activeTabId); } },
+    { id: 'save-chat', title: 'Save Chat', description: 'Save current chat log', shortcut: '', icon: 'save', action: () => document.getElementById('saveChatBtn')?.click() },
+];
+
+let commandPaletteState = {
+    isOpen: false,
+    selectedIndex: 0,
+    filteredCommands: []
+};
+
+function openCommandPalette() {
+    const overlay = document.getElementById('commandPalette');
+    const input = document.getElementById('commandPaletteInput');
+    if (!overlay || !input) return;
+    
+    overlay.classList.remove('hidden');
+    input.value = '';
+    input.focus();
+    commandPaletteState.isOpen = true;
+    commandPaletteState.selectedIndex = 0;
+    commandPaletteState.filteredCommands = [...commandPaletteCommands];
+    renderCommandPaletteResults();
+}
+
+function getOpenFileContext() {
+    const maxFiles = state.personality?.ai?.contextFiles ?? 0;
+    if (!maxFiles || !Array.isArray(state.openTabs) || state.openTabs.length === 0) return [];
+
+    const maxCharsPerFile = 4000;
+    const activeFirst = [];
+    const activeTab = state.openTabs.find(t => t.id === state.activeTabId);
+    if (activeTab) activeFirst.push(activeTab);
+    state.openTabs.forEach(tab => {
+        if (!activeFirst.includes(tab)) activeFirst.push(tab);
+    });
+
+    return activeFirst
+        .filter(tab => tab.type === 'file')
+        .slice(0, maxFiles)
+        .map(tab => ({
+            path: tab.path,
+            content: (tab.content || '').slice(0, maxCharsPerFile)
+        }));
+}
+
+function closeCommandPalette() {
+    const overlay = document.getElementById('commandPalette');
+    if (overlay) overlay.classList.add('hidden');
+    commandPaletteState.isOpen = false;
+}
+
+function filterCommands(query) {
+    if (!query) {
+        commandPaletteState.filteredCommands = [...commandPaletteCommands];
+    } else {
+        const lowerQuery = query.toLowerCase();
+        commandPaletteState.filteredCommands = commandPaletteCommands.filter(cmd => 
+            cmd.title.toLowerCase().includes(lowerQuery) || 
+            cmd.description.toLowerCase().includes(lowerQuery)
+        );
+    }
+    commandPaletteState.selectedIndex = 0;
+    renderCommandPaletteResults();
+}
+
+function renderCommandPaletteResults() {
+    const container = document.getElementById('commandPaletteResults');
+    if (!container) return;
+    
+    if (commandPaletteState.filteredCommands.length === 0) {
+        container.innerHTML = '<div class="command-palette-empty">No commands found</div>';
+        return;
+    }
+    
+    container.innerHTML = commandPaletteState.filteredCommands.map((cmd, index) => `
+        <div class="command-item ${index === commandPaletteState.selectedIndex ? 'selected' : ''}" data-index="${index}">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                <use href="#icon-${cmd.icon}"></use>
+            </svg>
+            <div class="command-item-content">
+                <div class="command-item-title">${cmd.title}</div>
+                <div class="command-item-description">${cmd.description}</div>
+            </div>
+            ${cmd.shortcut ? `<span class="command-item-shortcut">${cmd.shortcut}</span>` : ''}
+        </div>
+    `).join('');
+    
+    container.querySelectorAll('.command-item').forEach(item => {
+        item.addEventListener('click', () => {
+            const index = parseInt(item.dataset.index);
+            executeCommand(index);
+        });
+        item.addEventListener('mouseenter', () => {
+            commandPaletteState.selectedIndex = parseInt(item.dataset.index);
+            updateSelectedItem();
+        });
+    });
+}
+
+function updateSelectedItem() {
+    const items = document.querySelectorAll('.command-item');
+    items.forEach((item, index) => {
+        item.classList.toggle('selected', index === commandPaletteState.selectedIndex);
+    });
+    const selectedItem = items[commandPaletteState.selectedIndex];
+    if (selectedItem) selectedItem.scrollIntoView({ block: 'nearest' });
+}
+
+function executeCommand(index) {
+    const cmd = commandPaletteState.filteredCommands[index];
+    if (cmd && cmd.action) {
+        closeCommandPalette();
+        cmd.action();
+    }
+}
+
+function handleCommandPaletteKeydown(e) {
+    if (!commandPaletteState.isOpen) return;
+    
+    switch (e.key) {
+        case 'ArrowDown':
+            e.preventDefault();
+            commandPaletteState.selectedIndex = Math.min(
+                commandPaletteState.selectedIndex + 1,
+                commandPaletteState.filteredCommands.length - 1
+            );
+            updateSelectedItem();
+            break;
+        case 'ArrowUp':
+            e.preventDefault();
+            commandPaletteState.selectedIndex = Math.max(commandPaletteState.selectedIndex - 1, 0);
+            updateSelectedItem();
+            break;
+        case 'Enter':
+            e.preventDefault();
+            executeCommand(commandPaletteState.selectedIndex);
+            break;
+        case 'Escape':
+            e.preventDefault();
+            closeCommandPalette();
+            break;
+    }
+}
+
+// Global keyboard shortcut for command palette
+document.addEventListener('keydown', (e) => {
+    // Ctrl+Shift+P or Ctrl+P to open command palette
+    if ((e.ctrlKey || e.metaKey) && (e.key === 'p' || e.key === 'P')) {
+        e.preventDefault();
+        if (commandPaletteState.isOpen) {
+            closeCommandPalette();
+        } else {
+            openCommandPalette();
+        }
+    }
+    // Ctrl+, for settings
+    if ((e.ctrlKey || e.metaKey) && e.key === ',') {
+        e.preventDefault();
+        openSettingsModal();
+    }
+});
+
+// Setup command palette input listener
+document.getElementById('commandPaletteInput')?.addEventListener('input', (e) => {
+    filterCommands(e.target.value);
+});
+
+document.getElementById('commandPaletteInput')?.addEventListener('keydown', handleCommandPaletteKeydown);
+
+// Close on overlay click
+document.getElementById('commandPalette')?.addEventListener('click', (e) => {
+    if (e.target.id === 'commandPalette') closeCommandPalette();
+});
+
+
+// Start
+init();
+
+
+

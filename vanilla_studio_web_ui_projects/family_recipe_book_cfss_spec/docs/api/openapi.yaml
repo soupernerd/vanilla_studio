@@ -1,0 +1,7 @@
+﻿openapi: 3.0.3
+info:
+  title: Family Recipe Book
+  version: 0.1.0
+  description: Static recipe gallery with inline data; no API endpoints for MVP.
+paths: {}
+components: {}

@@ -1,0 +1,1 @@
+This is Vanilla Studios Default Personality. Don't edit. To change personalities, create a new folder in the vanilla_studio_web_ui/personalities/ directory and set the PERSONALITY_NAME environment variable to the folder name.

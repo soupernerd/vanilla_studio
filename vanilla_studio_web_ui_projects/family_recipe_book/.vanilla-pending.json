@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "savedAt": 1769689779828,
+  "pending": [
+    {
+      "changeId": "chg_1769689762646_60150603",
+      "projectName": "family_recipe_book",
+      "filePath": "test.txt",
+      "originalContent": null,
+      "originalStat": null,
+      "isNewFile": true,
+      "changedAt": 1769689762646,
+      "source": "ai",
+      "status": "pending",
+      "metadata": {
+        "tool": "create_file"
+      }
+    },
+    {
+      "changeId": "chg_1769689779828_07509543",
+      "projectName": "family_recipe_book",
+      "filePath": "test2.txt",
+      "originalContent": null,
+      "originalStat": null,
+      "isNewFile": true,
+      "changedAt": 1769689779828,
+      "source": "ai",
+      "status": "pending",
+      "metadata": {
+        "tool": "create_file"
+      }
+    }
+  ]
+}

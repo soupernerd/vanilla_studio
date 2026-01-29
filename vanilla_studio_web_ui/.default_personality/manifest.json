@@ -1,0 +1,7 @@
+{
+    "name": "Vanilla Studio Learning Mode",
+    "version": "1.0.0",
+    "description": "A learning-focused personality with helpful explanations and hints",
+    "author": "Vanilla Studio Team",
+    "extends": "learning"
+}

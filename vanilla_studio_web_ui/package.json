@@ -1,0 +1,31 @@
+{
+    "name": "vanilla-studio-webui",
+    "version": "0.1.0",
+    "description": "Vanilla Studio WebUI - A Replit-like interface for AI-assisted development",
+    "main": "server.js",
+    "scripts": {
+        "start": "node server.js",
+        "dev": "node --watch server.js",
+        "test": "node --test --test-force-exit ./tests/*.test.js",
+        "lint": "eslint server/ public/scripts/ --max-warnings 350",
+        "lint:fix": "eslint server/ public/scripts/ --fix"
+    },
+    "keywords": [
+        "vanilla",
+        "ai",
+        "development",
+        "ide"
+    ],
+    "author": "",
+    "license": "MIT",
+    "dependencies": {
+        "archiver": "^7.0.1",
+        "diff": "^5.2.0",
+        "dotenv": "^16.3.1",
+        "express": "^4.18.2",
+        "ws": "^8.16.0"
+    },
+    "devDependencies": {
+        "eslint": "^9.39.2"
+    }
+}

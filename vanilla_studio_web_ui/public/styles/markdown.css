@@ -1,0 +1,116 @@
+/* ============================================================
+   Markdown Content Styling
+   ============================================================ */
+.markdown-content,
+#markdownContent {
+    padding: var(--space-lg);
+    color: var(--text-primary);
+    line-height: 1.7;
+    max-width: 100%;
+    overflow-x: auto;
+}
+
+.markdown-content h1,
+#markdownContent h1 {
+    font-size: 1.8em;
+    font-weight: 600;
+    margin: 0 0 var(--space-md) 0;
+    padding-bottom: var(--space-sm);
+    border-bottom: 1px solid var(--border-color);
+    color: var(--text-primary);
+}
+
+.markdown-content h2,
+#markdownContent h2 {
+    font-size: 1.4em;
+    font-weight: 600;
+    margin: var(--space-lg) 0 var(--space-sm) 0;
+    color: var(--text-primary);
+}
+
+.markdown-content h3,
+#markdownContent h3 {
+    font-size: 1.15em;
+    font-weight: 600;
+    margin: var(--space-md) 0 var(--space-xs) 0;
+    color: var(--text-secondary);
+}
+
+.markdown-content p,
+#markdownContent p {
+    margin: 0 0 var(--space-sm) 0;
+}
+
+.markdown-content ul,
+#markdownContent ul,
+.markdown-content ol,
+#markdownContent ol {
+    margin: 0 0 var(--space-sm) 0;
+    padding-left: var(--space-lg);
+}
+
+.markdown-content li,
+#markdownContent li {
+    margin: var(--space-xs) 0;
+}
+
+.markdown-content code,
+#markdownContent code {
+    background: var(--bg-tertiary);
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-family: var(--font-mono);
+    font-size: 0.9em;
+}
+
+.markdown-content pre,
+#markdownContent pre {
+    background: var(--bg-tertiary);
+    padding: var(--space-md);
+    border-radius: 8px;
+    overflow-x: auto;
+    margin: var(--space-sm) 0;
+}
+
+.markdown-content pre code,
+#markdownContent pre code {
+    background: none;
+    padding: 0;
+}
+
+.markdown-content strong,
+#markdownContent strong {
+    color: var(--accent-primary);
+    font-weight: 600;
+}
+
+.markdown-content table,
+#markdownContent table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: var(--space-sm) 0;
+}
+
+.markdown-content th,
+#markdownContent th,
+.markdown-content td,
+#markdownContent td {
+    padding: var(--space-sm);
+    border: 1px solid var(--border-color);
+    text-align: left;
+}
+
+.markdown-content th,
+#markdownContent th {
+    background: var(--bg-tertiary);
+    font-weight: 600;
+}
+
+.markdown-content blockquote,
+#markdownContent blockquote {
+    border-left: 3px solid var(--accent-primary);
+    padding-left: var(--space-md);
+    margin: var(--space-sm) 0;
+    color: var(--text-secondary);
+    font-style: italic;
+}

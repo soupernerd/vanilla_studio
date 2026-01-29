@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "savedAt": 1769689934898,
+  "pending": [
+    {
+      "changeId": "chg_1769689934898_1e29dea2",
+      "projectName": "family_recipe_book_cfss_spec",
+      "filePath": "test 1.txt",
+      "originalContent": null,
+      "originalStat": null,
+      "isNewFile": true,
+      "changedAt": 1769689934898,
+      "source": "ai",
+      "status": "pending",
+      "metadata": {
+        "tool": "create_file"
+      }
+    }
+  ]
+}
